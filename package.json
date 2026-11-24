@@ -1,0 +1,15 @@
+{
+  "name": "jmem-mvp",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=24"},
+  "exports": {".": "./src/index.js"},
+  "scripts": {
+    "test": "node --test --test-isolation=none test/*.test.js",
+    "acceptance": "node --test --test-isolation=none test/acceptance.test.js test/jme1.test.js",
+    "evidence": "node scripts/evidence.js",
+    "prompts": "node scripts/prompt-review.js",
+    "independent-probes": "node scripts/independent-probes.js",
+    "search-blackbox": "node scripts/search-blackbox.js"
+  }
+}
