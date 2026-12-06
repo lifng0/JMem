@@ -181,9 +181,9 @@ test('R3-4 R3-5 R3-6 · 确认稿原样、批次有序、重复常驻保留、�
   }]))
   await db.append(fresh, {'旁注': '仅对话追加'})
   assert.equal(await run(db, () => assert.fail('关联待补或追加不应单独触发')), false)
-  // SHA-256 of the t202 code block body in the bots prompt review, excluding the fence.
+  // SHA-256 of the t269 standing maintenance addendum confirmed on 2026-12-06.
   assert.equal(createHash('sha256').update(dreamingSystem).digest('hex'),
-    '609a4d80d86e19d856c1100f815d97f49e26df4cf8f1802b1bbf42191d7f9d27')
+    '4b8da122a576fd837b44ba8a4278a40cb411143b886f68c552bee338a38a1c58')
 })
 
 test('R3-2 R3-3 R3-12 · 批次快照保留晚到差评与新增，超时留待继续，输入和输出纳入 token 上限', async t => {
