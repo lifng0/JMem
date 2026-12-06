@@ -44,6 +44,8 @@ ctx.plugin({
 
 主模型和摘要模型通过 DSH 标准 provider/model 配置选择。关联整理默认沿用当步路由，也可用 `associationRoute: {provider, model}` 指定宿主已注册路由。用宿主的秘密注入渠道为 JMem 设置 `JMEM_DASHSCOPE_API_KEY`。缺少向量配置时插件明确拒绝启动。常驻默认空，显式测试清单只在受控入口使用。启用与常驻资格分别维护。
 
+Dreaming 使用独立空闲计时器，在对话恢复后继续后台维护。可通过 `dreaming` 配置 `idleMs`（默认 600000 毫秒）、`maxMs`（90000 毫秒）、`maxTokens`（每轮 48000，计入输入与输出）、`batchSize`（8 条）、`recentMs`（7 天）和 `minBad`（1 条近期差评）。默认沿用对话模型路由，也可用 `dreaming.route: {provider, model}` 指定路由。常驻继续使用顶层 `residentBudget`。
+
 单 agent 的官方 CLI profile 可在 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 中向已有 profile 添加以下条目。包装模块把配置中的字符串转换为插件所需的命名空间函数，多 agent 路由仍用上面的程序化入口。
 
 ```yaml

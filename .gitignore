@@ -10,6 +10,8 @@
 !/src/agent.js
 !/src/association-prompt.js
 !/src/dsh-plugin.js
+!/src/dreaming.js
+!/src/dreaming-prompt.js
 !/src/dsh-profile.js
 !/src/embedding.js
 !/src/index.js
@@ -31,6 +33,8 @@
 /test/*
 !/test/acceptance.test.js
 !/test/core.test.js
+!/test/cut2-reviews.test.js
+!/test/cut3-dreaming.test.js
 !/test/dsh-maintenance.test.js
 !/test/fixtures.js
 !/test/jme1-fixture.js
@@ -106,3 +110,9 @@ tmp/
 temp/
 .jmem-*/
 .jme*/
+
+!/scripts/coop-acceptance.js
+!/scripts/coop-acceptance-budget.js
+!/scripts/coop-acceptance-provider.js
+!/scripts/coop-acceptance-cases.js
+!/test/coop-acceptance.test.js

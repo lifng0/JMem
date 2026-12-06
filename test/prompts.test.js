@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {promptReview} from '../scripts/prompt-review.js'
-import {agentTools, definitions, systemPrinciples, templates} from '../src/agent.js'
+import {agentTools, definitions, help, keyValueDefinition, systemPrinciples, templates} from '../src/agent.js'
+import {associationSystem, associationTool} from '../src/association-prompt.js'
 const baseline = JSON.parse(readFileSync(new URL('./fixtures/t153-prompt-baseline.json', import.meta.url), 'utf8'))
 
 test('提示词审阅全文与导出一致', async () => {
@@ -36,7 +37,7 @@ test('创建顶层说明、内容 schema 与帮助共享拆分原则及保留键
   const reserved = lines.find(line => line.startsWith('保留键由系统'))
   assert.ok(writer && reserved)
   assert.equal(create.parameters.properties['内容'].description,
-    writer + reserved + '填写键到值的对象。合成例：{"场景":"项目讨论"}。')
+    [writer, keyValueDefinition, reserved + '填写键到值的对象。合成例：{"场景":"项目讨论"}。'].join('\n'))
   assert.ok(create.description.includes(writer) && create.description.includes(reserved))
   for (const phrase of [
     '经历、印象、推测和分歧', '开放词条', '推荐词仅供参考', '比较词条的键和值',
@@ -45,7 +46,7 @@ test('创建顶层说明、内容 schema 与帮助共享拆分原则及保留键
   ]) assert.ok(writer.includes(phrase), phrase)
   for (const phrase of [
     '系统自动生成或维护', '无需自行填写', '为避免混淆，内容区不能重复定义',
-    '创建时间是记忆的写入时间', '事件发生时间请另写在内容区', '好评率尚未实现，当前没有好评率信息',
+    '创建时间是记忆的写入时间', '事件发生时间请另写在内容区', '好评率由宿主按评价事件统计展示，不代表正确率，创建时不要填',
   ]) assert.ok(reserved.includes(phrase), phrase)
 })
 
@@ -68,7 +69,7 @@ test('创建格式指引与帮助一致，短示例紧跟指引且不进入参�
   const example = '格式示例（仅用于说明，未真实写入）。原话：“' + original +
     '”（已知年份2026年）\n对应词条：' + payload + '\n按实际信息选择键名。'
   for (const description of [create.description, help]) {
-    assert.ok(description.includes(format + '\n' + example))
+    assert.ok(description.includes([format, keyValueDefinition, example].join('\n')))
     assert.equal(description.split(example).length - 1, 1)
   }
   const schema = JSON.stringify(create.parameters)
@@ -82,7 +83,18 @@ test('创建格式指引与帮助一致，短示例紧跟指引且不进入参�
   assert.deepEqual(shape, {anyOf: baseline.preservedTools.memory_create.parameters.properties['内容'].additionalProperties.anyOf})
 })
 
-test('工具说明遵循审阅基线，系统原则和模板保持不变', () => {
+test('所有写入词条的提示入口复用同一键值定义', () => {
+  const create = definitions.memory_create
+  const writer = help.split('\n').find(line => line.startsWith('宽松、忠实地记录'))
+  const format = help.split('\n').find(line => line.startsWith('键名用'))
+  for (const prompt of [systemPrinciples, help, create.description, create.parameters.properties['内容'].description,
+    associationSystem, associationTool.description, associationTool.parameters.properties['键'].description]) {
+    assert.ok(prompt.includes(keyValueDefinition))
+  }
+  for (const guide of [writer, format]) assert.ok(help.includes(guide + '\n' + keyValueDefinition))
+})
+
+test('工具说明、系统原则和模板遵循审阅基线', () => {
   const {memory_search, ...preservedTools} = definitions
   const search = memory_search.parameters.properties
   for (const phrase of ['多版本、冲突和未核验信息', '分区不保证为真或最终结论',
@@ -134,7 +146,7 @@ test('提示导出反映已实现的 DSH 流程和已验证范围', async () => 
   const introduction = review.split('## 工具定义与全部参数')[0]
   assert.match(introduction, /已实现常驻注入和压缩后的关联整理与启用/u)
   assert.match(introduction, /官方 DSH 宿主上用受控 provider 验证，自定义 CLI profile 也已验证工具注册和合成创建/u)
-  assert.match(introduction, /完整 dreaming 与反馈尚未实现，真实模型效果尚未验证/u)
+  assert.match(introduction, /已实现对话评价、未评价名单和独立的 Dreaming 空闲维护。真实模型效果尚未验证/u)
   assert.match(introduction, /通过 DSH PromptSection 装配/u)
   assert.doesNotMatch(introduction, /未接宿主|未来宿主|因此没有对应提示/u)
 })
@@ -146,6 +158,8 @@ test('四个工具去除说明和示例后与 t162 结构基线精确一致', ()
     const keys = Object.keys(value).filter(key => key !== 'description' && key !== 'examples').sort()
     return Object.fromEntries(keys.map(key => [key, canonical(value[key])]))
   }
-  const digest = createHash('sha256').update(JSON.stringify(canonical(definitions))).digest('hex')
+  const {memory_bad_review, memory_mark_remaining_good, ...originalTools} = definitions
+  assert.ok(memory_bad_review && memory_mark_remaining_good)
+  const digest = createHash('sha256').update(JSON.stringify(canonical(originalTools))).digest('hex')
   assert.equal(digest, 'a9eb07844ba3e63887569709f571327c99d0732a7785a6ab4f2ffa60d4a81e26')
 })

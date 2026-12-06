@@ -115,7 +115,7 @@ test('来源会话三项 OR、跨字段 AND 和显式来源呈现', async t => {
   scope['搜索范围']['来源会话'] = ['synthetic-b']
   assert.deepEqual(ids(await call('memory_search', scope)), ['mem:2'])
   const noSource = await call('memory_search', {...active, '搜索范围': {'记忆编号': ['mem:4']}})
-  assert.match(noSource.rawToolOutput, /来源会话 未记录.*\n溯源 · 未记录/u)
+  assert.match(noSource.rawToolOutput, /来源会话 未记录.*\n反馈 · 尚无评价\n溯源 · 未记录/u)
   assert.match((await call('memory_read', {'记忆编号': 'mem:1'})).rawToolOutput, /来源会话 synthetic-a/u)
   assert.match((await call('memory_read', {'记忆编号': 'mem:4'})).rawToolOutput, /来源会话 未记录/u)
 })

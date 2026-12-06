@@ -27,7 +27,8 @@ test('手算向量与标注合成库：范围、异名召回、精排、多值�
 test('黑盒工具：创建宽松、待启用可读取，拒绝越权与调试输出', async t => {
   const db = fixture(t).open()
   const tools = Object.fromEntries(agentTools(db).map(tool => [tool.name, tool.run]))
-  assert.deepEqual(Object.keys(tools), ['memory_create', 'memory_search', 'memory_read', 'memory_help'])
+  assert.deepEqual(Object.keys(tools), ['memory_create', 'memory_search', 'memory_read', 'memory_help',
+    'memory_bad_review', 'memory_mark_remaining_good'])
   assert.match(await tools.memory_create({'内容': {'合成观察': '可能是红色', '环境': '虚构沙盘'}}), /mem:1.*待启用/u)
   assert.match(await tools.memory_create({'内容': {'合成观察': '可能是蓝色'}}), /mem:2/u)
   assert.match(await tools.memory_read({'记忆编号': 'mem:1'}), /可能是红色/u)
@@ -81,8 +82,10 @@ test('5.1 搜索和读取共用正文格式，管理行仅在按编号读取时�
     assert.match(output, /^"中文：别名"：保留键名$/mu)
     assert.match(output, /来源会话 synthetic-session · 创建时工作目录 \/synthetic\/work/u)
     assert.match(output, /溯源 · \{"sessionId":"synthetic-session","seq":4\}/u)
-    assert.doesNotMatch(output, /反馈 ·|记忆状态 ·/u)
+    assert.match(output, /反馈 · 尚无评价\n溯源 ·/u)
   }
   assert.doesNotMatch(search, /^管理 ·/mu)
+  assert.match(search, /\n记忆状态 · 未评价：/u)
+  assert.doesNotMatch(detail, /记忆状态 ·/u)
   assert.match(detail, /^溯源 · .*\n管理 · 已启用 · 活跃 · 普通$/mu)
 })

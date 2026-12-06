@@ -91,7 +91,7 @@ function* toolChunks(inputs) {
   yield {type: 'finish', reason: {kind: 'tool-calls'}}
 }
 
-async function associationFixture(t, stream, timing = {}) {
+async function associationFixture(t, stream, {beforeMaintenance, ...timing} = {}) {
   const {directory} = fixture(t)
   const hooks = new Map()
   const agentHooks = new Map()
@@ -108,9 +108,10 @@ async function associationFixture(t, stream, timing = {}) {
     systemPrompt: {section() {}, context() {}},
     tools: {register: tool => tools.set(tool.name, tool)},
   }, model: {current: () => selection},
-  async runMaintenance(work) {
-    try { await work(new AbortController().signal) }
-    finally { settleIdle() }
+  status: 'idle',
+  runMaintenance(work) {
+    beforeMaintenance?.()
+    return work(new AbortController().signal).finally(settleIdle)
   }}
   const ctx = {
     on: (name, fn) => hooks.set(name, fn),
@@ -188,7 +189,8 @@ test('压缩前文、已确认提示、最多十二项候选依次给模型，�
   const [request] = f.requests
   assert.equal(request.purpose, 'jmem-association')
   assert.deepEqual(request.tools, [associationTool])
-  assert.deepEqual([...f.tools.keys()], ['memory_create', 'memory_search', 'memory_read', 'memory_help'])
+  assert.deepEqual([...f.tools.keys()], ['memory_create', 'memory_search', 'memory_read', 'memory_help',
+    'memory_bad_review', 'memory_mark_remaining_good'])
   assert.deepEqual(request.messages.slice(0, -1), f.prefix)
   const material = request.messages.at(-1).content[0].text
   assert.ok(material.startsWith(associationSystem))
@@ -214,14 +216,20 @@ test('压缩前文、已确认提示、最多十二项候选依次给模型，�
   assert.doesNotMatch(f.state.text, /管理 ·/u)
 })
 
-test('缺少捕获前文先启用并延期，闲置补办使用本批正文和候选', async t => {
-  const f = await associationFixture(t, () => toolChunks([appendInput('mem:17', '补写关系', 'mem:1')]))
+test('闲置维护同步遇忙后重试，缺少捕获前文时用本批正文和候选补办', {timeout: 3000}, async t => {
+  let attempts = 0
+  const f = await associationFixture(t, () => toolChunks([appendInput('mem:17', '补写关系', 'mem:1')]), {
+    beforeMaintenance() {
+      if (++attempts === 1) throw Error('agent "synthetic" already has active work')
+    },
+  })
   f.checkpoint(false)
   await f.preStep()
   assert.equal(f.requests.length, 0)
   assert.equal(f.db.maintenance.associationBacklog().length, f.rows.length)
   assert.ok(f.rows.every(row => f.db.read(row.id).status === '已启用'))
   await f.idle()
+  assert.equal(attempts, 2)
   const [request] = f.requests
   assert.equal(request.messages.length, 1)
   const text = request.messages[0].content[0].text

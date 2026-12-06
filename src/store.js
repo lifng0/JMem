@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
-import {check, string, content, metadata, parser, defaults, errors, values} from './validation.js'
+import {check, string, content, metadata, parser, defaults, errors, values, contentKey} from './validation.js'
 import {query, passes, rank, idOrder} from './query.js'
 import {normalize} from './embedding.js'
 
@@ -105,6 +105,32 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         );
         CREATE INDEX IF NOT EXISTS entries_memory ON entries(memory_id);
         CREATE INDEX IF NOT EXISTS memories_partition ON memories(status, partition);
+        CREATE TABLE IF NOT EXISTS reviews (
+          id INTEGER PRIMARY KEY,
+          memory_id INTEGER NOT NULL REFERENCES memories(id),
+          retrieval_id TEXT NOT NULL,
+          verdict TEXT NOT NULL CHECK(verdict IN ('good', 'bad')),
+          reason TEXT,
+          rated_at INTEGER NOT NULL,
+          session_id TEXT NOT NULL,
+          UNIQUE(retrieval_id, memory_id)
+        );
+        CREATE INDEX IF NOT EXISTS reviews_memory ON reviews(memory_id, rated_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS dreaming_lease (
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1), round TEXT NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS dreaming_progress (
+          memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+          round TEXT NOT NULL, updated INTEGER NOT NULL, result TEXT NOT NULL,
+          seen_bad INTEGER NOT NULL, note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS dreaming_bad_versions (
+          memory_id INTEGER PRIMARY KEY REFERENCES memories(id), version INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS dreaming_changes (
+          id INTEGER PRIMARY KEY, time INTEGER NOT NULL, round TEXT NOT NULL, action TEXT NOT NULL,
+          memory_id INTEGER NOT NULL REFERENCES memories(id), reason TEXT NOT NULL, before TEXT, after TEXT
+        );
         CREATE TABLE IF NOT EXISTS append_requests (
           memory_id INTEGER NOT NULL REFERENCES memories(id), token TEXT NOT NULL, payload TEXT NOT NULL,
           PRIMARY KEY(memory_id, token)
@@ -192,7 +218,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       throw error
     }
   }
-  async function create(input, context = {}, origin, signal) {
+  async function create(input, context = {}, origin, signal, round) {
     signal?.throwIfAborted()
     const data = content(input, parse)
     const {source, cwd} = metadata(context, parse)
@@ -204,10 +230,17 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       const number = String(lastInsertRowid)
       insertEntries(number, data)
       if (origin) run('INSERT INTO maintenance(memory_id, origin) VALUES(?, ?)', number, JSON.stringify(origin))
+      if (round) {
+        requireRound(round)
+        run("UPDATE memories SET status = '已启用' WHERE id = ?", number)
+        queueVectorRepair('mem:' + number, round)
+        saveProgress('mem:' + number, round, '已处理', -1, '维护中新建')
+        logChange(round, '创建', 'mem:' + number, '维护中新建并立即启用')
+      }
       revise()
       return 'mem:' + number
     })
-    return prepareCommitted(id, signal)
+    return round ? prepareDreaming(id, signal) : prepareCommitted(id, signal)
   }
   function appendEntries(previous, delta) {
     const id = previous.id
@@ -432,13 +465,253 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       })
     },
   })
+  const reviews = Object.freeze({
+    recordBad({id, reason, retrievalId, sessionId, ratedAt}) {
+      return transaction(() => {
+        const previous = get('SELECT verdict, reason FROM reviews WHERE retrieval_id = ? AND memory_id = ?', retrievalId, id.slice(4))
+        run(`INSERT INTO reviews(memory_id, retrieval_id, verdict, reason, rated_at, session_id)
+          VALUES(?, ?, 'bad', ?, ?, ?)
+          ON CONFLICT(retrieval_id, memory_id) DO UPDATE SET verdict = excluded.verdict,
+            reason = excluded.reason, rated_at = excluded.rated_at, session_id = excluded.session_id`,
+        id.slice(4), retrievalId, reason, ratedAt, sessionId)
+        if (previous?.verdict !== 'bad' || previous.reason !== reason) {
+          run(`INSERT INTO dreaming_bad_versions VALUES (?, 1)
+            ON CONFLICT(memory_id) DO UPDATE SET version = version + 1`, id.slice(4))
+        }
+        return previous?.verdict === 'good'
+      })
+    },
+    markGood({ids, retrievalId, sessionId, ratedAt}) {
+      return transaction(() => {
+        const insert = db.prepare(`INSERT INTO reviews(memory_id, retrieval_id, verdict, rated_at, session_id)
+          VALUES(?, ?, 'good', ?, ?) ON CONFLICT(retrieval_id, memory_id) DO NOTHING`)
+        return ids.filter(id => insert.run(id.slice(4), retrievalId, ratedAt, sessionId).changes > 0)
+      })
+    },
+    unrated({ids, retrievalId}) {
+      const rated = new Set(all("SELECT 'mem:' || memory_id AS id FROM reviews WHERE retrieval_id = ?", retrievalId)
+        .map(row => row.id))
+      return ids.filter(id => !rated.has(id))
+    },
+    stats(id) {
+      const {good, bad} = get(`SELECT count(CASE WHEN verdict = 'good' THEN 1 END) AS good,
+        count(CASE WHEN verdict = 'bad' THEN 1 END) AS bad FROM reviews WHERE memory_id = ?`, id.slice(4))
+      return {good, bad}
+    },
+    query(id, {from, to, limit = 20, now = Date.now()} = {}) {
+      const time = (value, location, end) => {
+        const parsed = parse(value, location)
+        check(parsed.type === 'time', location)
+        return end ? parsed.end - Number(parsed.day) : parsed.start
+      }
+      const start = from === undefined ? Number.MIN_SAFE_INTEGER : time(from, '起始时间', false)
+      const end = to === undefined ? now : time(to, '结束时间', true)
+      check(start <= end, '评价时间范围')
+      check(Number.isSafeInteger(limit) && limit > 0 && limit <= 20, '评价条数')
+      return transaction(() => {
+        read(id)
+        const condition = 'FROM reviews WHERE memory_id = ? AND rated_at BETWEEN ? AND ?'
+        const args = [id.slice(4), start, end]
+        const {good, bad} = get(`SELECT count(CASE WHEN verdict = 'good' THEN 1 END) AS good,
+          count(CASE WHEN verdict = 'bad' THEN 1 END) AS bad ${condition}`, ...args)
+        const rows = all(`SELECT verdict, reason, rated_at AS ratedAt, session_id AS sessionId,
+          retrieval_id AS retrievalId ${condition} ORDER BY rated_at DESC, id DESC LIMIT ?`, ...args, limit)
+          .map(({reason, ...row}) => row.verdict === 'bad' ? {...row, reason} : row)
+        const total = get('SELECT count(*) AS n FROM reviews WHERE memory_id = ?', id.slice(4)).n
+        return {good, bad, omitted: good + bad - rows.length, outside: total - good - bad, rows}
+      }, false)
+    },
+    recent(id) {
+      return all(`SELECT id, CAST(memory_id AS TEXT) AS memory_id, retrieval_id, verdict, reason, rated_at, session_id
+        FROM reviews WHERE memory_id = ? ORDER BY rated_at DESC, id DESC LIMIT 5`, id.slice(4)).map(row => ({...row}))
+    },
+  })
+  function logChange(round, action, id, reason, before, after) {
+    run('INSERT INTO dreaming_changes(time, round, action, memory_id, reason, before, after) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      Date.now(), round, action, id.slice(4), reason, JSON.stringify(before ?? null), JSON.stringify(after ?? null))
+  }
+  function saveProgress(id, round, result, version, note) {
+    run(`INSERT INTO dreaming_progress VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(memory_id) DO UPDATE SET round = excluded.round, updated = excluded.updated,
+        result = excluded.result, seen_bad = excluded.seen_bad, note = excluded.note`,
+    id.slice(4), round, Date.now(), result, version, note ?? null)
+  }
+  function queueVectorRepair(id, round) {
+    const row = read(id)
+    if (row.status !== '已启用' || row.ready) return
+    // Reuse the enabled-memory vector lane without scheduling an association call.
+    run(`INSERT INTO maintenance(memory_id, batch, phase) VALUES (?, ?, 'relation_vector_pending')
+      ON CONFLICT(memory_id) DO UPDATE SET batch = coalesce(maintenance.batch, excluded.batch),
+        phase = excluded.phase WHERE maintenance.phase <> 'relation_pending'`, id.slice(4), round)
+  }
+  async function prepareDreaming(id, signal) {
+    const row = await prepareCommitted(id, signal)
+    signal?.throwIfAborted()
+    if (row.ready) transaction(() => {
+      if (read(id).ready) maintenance.relationVectorsReady(id)
+    })
+    return row
+  }
+  function requireRound(round) {
+    check(get('SELECT 1 FROM dreaming_lease WHERE round = ? AND expires > ?', round, Date.now()), '维护轮次已结束')
+  }
+  function enabled(id) {
+    const row = read(id)
+    check(row.status === '已启用', id + ' 须已启用')
+    return row
+  }
+  const dreaming = Object.freeze({
+    begin(round, {now, recentMs, batchSize, minBad, maxMs}) {
+      return transaction(() => {
+        const clock = Date.now()
+        if (get('SELECT 1 FROM dreaming_lease WHERE expires > ?', clock)) return []
+        const batch = all(`
+          WITH candidates AS (
+            SELECT CAST(m.id AS TEXT) AS id, m.id AS number, p.note, p.updated, job.phase,
+              coalesce(v.version, 0) AS version,
+              (SELECT count(*) FROM reviews WHERE memory_id = m.id AND verdict = 'bad'
+                AND rated_at BETWEEN ? AND ?) AS bad,
+              coalesce(p.result = '待继续', 0) AS continued,
+              p.memory_id IS NULL AS fresh, coalesce(p.seen_bad, -1) AS seen
+            FROM memories m LEFT JOIN dreaming_progress p ON m.id = p.memory_id
+              LEFT JOIN dreaming_bad_versions v ON m.id = v.memory_id
+              LEFT JOIN maintenance job ON m.id = job.memory_id WHERE m.status = '已启用'
+          )
+          SELECT *, CASE WHEN continued THEN 0 WHEN bad >= ? AND version > seen THEN 1 ELSE 2 END AS priority
+          FROM candidates WHERE continued OR (bad >= ? AND version > seen) OR fresh
+          ORDER BY priority, CASE WHEN priority = 0 THEN updated END,
+            CASE WHEN priority = 1 THEN bad END DESC, number LIMIT ?`, now - recentMs, now, minBad, minBad, batchSize)
+        if (!batch.length) return []
+        run('INSERT OR REPLACE INTO dreaming_lease VALUES (1, ?, ?)', round, clock + maxMs + 5000)
+        return batch.map(({id, ...item}) => ({...item, row: read('mem:' + id)}))
+      })
+    },
+    end(round, batch, marked) {
+      transaction(() => {
+        if (!get('SELECT 1 FROM dreaming_lease WHERE round = ?', round)) return
+        for (const item of batch) {
+          if (!marked.has(item.row.id)) saveProgress(item.row.id, round, '待继续', item.seen, item.note)
+        }
+        run('DELETE FROM dreaming_lease WHERE round = ?', round)
+      })
+    },
+    mark(round, updates) {
+      transaction(() => {
+        requireRound(round)
+        for (const {id, result, version, note} of updates) {
+          saveProgress(id, round, result, version, note)
+          logChange(round, '标记进度', id, note || result, undefined, result)
+        }
+      })
+    },
+    create(input, round, signal) {
+      return create(input, {}, undefined, signal, round)
+    },
+    async maintain(round, {id, action, key, value, original}, signal, measure, limit) {
+      signal.throwIfAborted()
+      contentKey(key, '键')
+      check(!/^(?:time|path|mem):/u.test(key), '键')
+      const nextValues = values(value, parse, '值').map(item => item.raw)
+      const beforeValues = action === '修改' ? values(original, parse, '原值').map(item => item.raw) : nextValues
+      const change = transaction(() => {
+        requireRound(round)
+        assertModel()
+        const row = read(id)
+        const before = Object.hasOwn(row.content, key) ? row.content[key] : null
+        const residentIds = row.presentation === '常驻' ? maintenance.residentIds() : []
+        const usage = residentIds.length ? measure(residentIds) : 0
+        const reason = action === '追加' ? '补充词条' : '修正记录或关联'
+        if (action === '追加') {
+          appendEntries(row, {[key]: value})
+        } else {
+          const remaining = before === null ? [] : [before].flat()
+          let first = remaining.length
+          for (const wanted of beforeValues) {
+            const index = remaining.indexOf(wanted)
+            check(index >= 0, id + ' 的原词条值不存在')
+            first = Math.min(first, index)
+            remaining.splice(index, 1)
+          }
+          if (action === '修改') remaining.splice(first, 0, ...nextValues)
+          const {content: data} = row
+          if (remaining.length) data[key] = remaining.length === 1 ? remaining[0] : remaining
+          else delete data[key]
+          run('UPDATE memories SET content = ? WHERE id = ?', JSON.stringify(data), id.slice(4))
+          const vectors = all('SELECT role, raw, vector FROM entries WHERE memory_id = ? AND key = ? AND vector IS NOT NULL',
+            id.slice(4), key)
+          run('DELETE FROM entries WHERE memory_id = ? AND key = ?', id.slice(4), key)
+          if (remaining.length) {
+            insertEntries(id.slice(4), {[key]: data[key]})
+            for (const {role, raw, vector} of vectors) {
+              run('UPDATE entries SET vector = ? WHERE memory_id = ? AND key = ? AND role = ? AND raw = ? AND vector IS NULL',
+                vector, id.slice(4), key, role, raw)
+            }
+          }
+        }
+        if (residentIds.length) {
+          const projected = measure(residentIds)
+          check(projected <= Math.max(usage, limit), id + ` 的常驻占用将从 ${usage} 增至 ${projected}，上限 ${limit}`)
+        }
+        const data = read(id).content
+        const after = Object.hasOwn(data, key) ? data[key] : null
+        logChange(round, action, id, reason, {key, value: before}, {key, value: after})
+        queueVectorRepair(id, round)
+        revise()
+        return {id, action, key, before, after}
+      })
+      const {ready} = await prepareDreaming(id, signal)
+      return {...change, ready}
+    },
+    move(round, ids, target) {
+      return transaction(() => {
+        requireRound(round)
+        return ids.map(id => {
+          const before = enabled(id).partition
+          if (before !== target) {
+            run('UPDATE memories SET partition = ? WHERE id = ?', target, id.slice(4))
+            logChange(round, '移区', id, '调整直接检索范围', before, target)
+          }
+          return {id, before, after: target, changed: before !== target}
+        })
+      })
+    },
+    updateResidents(round, add, remove, measure, limit) {
+      return transaction(() => {
+        requireRound(round)
+        const ids = maintenance.residentIds()
+        const usage = measure(ids)
+        for (const id of add) enabled(id)
+        for (const id of remove) read(id)
+        const added = add.filter(id => !ids.includes(id))
+        const removed = remove.filter(id => ids.includes(id))
+        const target = [...ids.filter(id => !removed.includes(id)), ...added]
+          .sort((a, b) => idOrder({id: a}, {id: b}))
+        const projected = measure(target)
+        if (projected > limit && (added.length || removed.length)) return {ok: false, ids, usage, limit, projected}
+        for (const [changed, previous, next] of [[added, '普通', '常驻'], [removed, '常驻', '普通']]) {
+          for (const id of changed) {
+            run('UPDATE memories SET presentation = ? WHERE id = ?', next, id.slice(4))
+            logChange(round, '调整常驻', id, next === '常驻' ? '加入常驻评估名单' : '移出常驻评估名单', previous, next)
+          }
+        }
+        return {ok: true, ids: target, usage: projected, limit, added, removed}
+      })
+    },
+  })
   return Object.freeze({
-    create, append, read, search, retry, rebuildVectors, maintenance, close: () => db.close(),
+    create, append, read, search, retry, rebuildVectors, maintenance, reviews, dreaming, close: () => db.close(),
     [internal]: {
       activate(id, partition = '活跃') {
         check(['活跃', '历史'].includes(partition), '分区')
         read(id)
         run("UPDATE memories SET status = '已启用', partition = ? WHERE id = ?", partition, id.slice(4))
+      },
+      dreamingRecords() {
+        return {
+          changes: all("SELECT time, round, action, 'mem:' || memory_id AS id, reason, before, after FROM dreaming_changes ORDER BY dreaming_changes.id")
+            .map(row => ({...row, before: JSON.parse(row.before), after: JSON.parse(row.after)})),
+          progress: all("SELECT 'mem:' || memory_id AS id, round, result, note FROM dreaming_progress"),
+        }
       },
       snapshot() {
         return transaction(() => ({
