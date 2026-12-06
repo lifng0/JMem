@@ -16,6 +16,20 @@ export function normalize(vector, dimensions) {
   const norm = Math.sqrt(scaled.reduce((sum, value) => sum + value * value, 0))
   return scaled.map(value => value / norm)
 }
+export function decodeNativeEmbeddings(body, count, dimensions) {
+  const flat = body != null && Object.hasOwn(body, 'embeddings')
+  if (flat && Object.hasOwn(body, 'output')) throw new EmbeddingError('invalid-response')
+  const items = flat ? body.embeddings : body?.output?.embeddings
+  if (!Array.isArray(items) || items.length !== count) throw new EmbeddingError('invalid-response')
+  const ordered = new Map()
+  for (const item of items) {
+    const index = flat ? item?.index : item?.text_index
+    if (!Number.isInteger(index) || index < 0 || index >= count || ordered.has(index) ||
+        Object.hasOwn(item, flat ? 'text_index' : 'index')) throw new EmbeddingError('invalid-response')
+    ordered.set(index, normalize(item.embedding, dimensions))
+  }
+  return Array.from({length: count}, (_, index) => ordered.get(index))
+}
 export function dashScope({
   baseURL = 'https://dashscope.aliyuncs.com', region = 'cn-beijing',
   model = 'qwen3.7-text-embedding', dimensions = 1024, apiKey,
@@ -26,7 +40,7 @@ export function dashScope({
   }
   const endpoint = new URL('/api/v1/services/embeddings/text-embedding/text-embedding', baseURL)
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password) throw new EmbeddingError('invalid-endpoint')
-  async function embed(texts, text_type) {
+  async function embed(texts, text_type, signal) {
     if (typeof apiKey !== 'string' || !apiKey.trim()) throw new EmbeddingError('missing-key')
     const vectors = []
     for (let start = 0; start < texts.length; start += batchSize) {
@@ -34,7 +48,7 @@ export function dashScope({
       let response
       try {
         response = await request(endpoint.href, {
-          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
+          method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
           headers: {Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json'},
           body: JSON.stringify({model, input: {texts: batch}, parameters: {dimension: dimensions, output_type: 'dense', text_type}}),
         })
@@ -48,22 +62,12 @@ export function dashScope({
       } catch {
         throw new EmbeddingError('invalid-response')
       }
-      const items = body?.output?.embeddings
-      if (!Array.isArray(items) || items.length !== batch.length) throw new EmbeddingError('invalid-response')
-      const ordered = new Map()
-      for (const item of items) {
-        const index = item?.text_index
-        if (!Number.isInteger(index) || index < 0 || index >= batch.length || ordered.has(index)) {
-          throw new EmbeddingError('invalid-response')
-        }
-        ordered.set(index, normalize(item.embedding, dimensions))
-      }
-      vectors.push(...batch.map((_, i) => ordered.get(i)))
+      vectors.push(...decodeNativeEmbeddings(body, batch.length, dimensions))
     }
     return vectors
   }
   return Object.freeze({model, dimensions, identity: JSON.stringify(['dashscope', region, endpoint.origin]),
-    embedDocuments: texts => embed(texts, 'document'), embedQueries: texts => embed(texts, 'query')})
+    embedDocuments: (texts, signal) => embed(texts, 'document', signal), embedQueries: (texts, signal) => embed(texts, 'query', signal)})
 }
 export function fakeEmbedding({model = 'synthetic-hash', dimensions = 8, vectors = {}} = {}) {
   const embed = (texts, purpose) => texts.map(text => {

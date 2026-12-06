@@ -115,24 +115,23 @@ test('参数边界、系统角色、路径、混合时间与 DST', async t => {
   const row = await db.create({'事件': ['time:2026-03-08', 'time:2026-03-09T00:00:00-04:00'],
     '路径': 'path:F:/Synthetic/', '日期字面': '2026-03-08'})
   db[internal].activate(row.id)
-  const hard = (key, op, value) => db.search({'分区': '活跃',
-    '搜索范围': {[key]: {op, '值': value}}})
-  assert.equal((await hard('事件', 'eq', 'time:2026-03-08T00:00:00-05:00')).results.length, 0)
-  assert.equal((await hard('事件', 'in', ['time:2026-03-09T04:00:00Z'])).results.length, 1)
-  assert.equal((await hard('事件', 'range', ['time:2026-03-09T03:59:00Z', 'time:2026-03-09T04:00:00Z'])).results.length, 1)
-  assert.equal((await hard('事件', 'range', ['time:2026-03-09T04:00:01Z', 'time:2026-03-09T05:00:00Z'])).results.length, 0)
-  assert.equal((await hard('路径', 'eq', 'path:F:/Synthetic')).results.length, 1)
-  assert.equal((await hard('路径', 'eq', 'path:f:/Synthetic')).results.length, 0)
+  const hard = (key, value) => db.search({'分区': '活跃', '搜索范围': {[key]: value}})
+  assert.equal((await hard('事件', ['time:2026-03-08T00:00:00-05:00'])).results.length, 0)
+  assert.equal((await hard('事件', ['time:2026-03-09T04:00:00Z'])).results.length, 1)
+  assert.equal((await hard('事件', {'时间段': [['time:2026-03-09T03:59:00Z', 'time:2026-03-09T04:00:00Z']]})).results.length, 1)
+  assert.equal((await hard('事件', {'时间段': [['time:2026-03-09T04:00:01Z', 'time:2026-03-09T05:00:00Z']]})).results.length, 0)
+  assert.equal((await hard('路径', ['path:F:/Synthetic'])).results.length, 1)
+  assert.equal((await hard('路径', ['path:f:/Synthetic'])).results.length, 0)
   const fuzzy = await db.search({'分区': '活跃', '匹配词条': {'路径': {'值': 'path:F:/Synthetic/round'}}})
   assert.equal(fuzzy.results[0].score, 0.8)
   const time = await db.search({'分区': '活跃', '匹配词条': {'事件': {'值': 'time:2026-03-16T04:00:00Z'}}})
   assert.equal(time.results[0].score, 0.5)
-  await assert.rejects(hard('创建时间', 'eq', 'time:2026-03-08'), /参数无效/u)
+  await assert.rejects(hard('创建时间', ['time:2026-03-08']), /参数无效/u)
   for (const invalid of ['time:2026-02-30', 'time:2026-01-01T10:00:00', 'path:relative', 'mem:0', 'text:标签', 'date:2026-03-08']) {
     await assert.rejects(db.create({'事件': invalid}), {location: '内容[0].值[0]'})
   }
-  await assert.rejects(hard('记忆编号', 'range', ['mem:1', 'mem:3'], '系统'))
-  await assert.rejects(hard('事件', 'or', '合成'))
+  await assert.rejects(hard('记忆编号', {'时间段': [['time:2026-03-08', 'time:2026-03-09']]}))
+  await assert.rejects(hard('事件', {op: 'or', '值': '合成'}))
   for (const bad of [{}, {'分区': '活跃'}, {'分区': '活跃', '返回条数': 21},
     ...[0, -1, Infinity, '2'].map(weight => ({'分区': '活跃', '匹配词条': {'事件': {'值': '合成', '权重': weight}}}))]) {
     await assert.rejects(db.search(bad))

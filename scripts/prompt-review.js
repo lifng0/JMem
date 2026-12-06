@@ -2,6 +2,8 @@ import {writeFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {agentTools, definitions, renderError, renderMemory, systemPrinciples, templates} from '../src/agent.js'
+import {associationCandidates, idleAssociationInput, notices, residentTemplate} from '../src/dsh-plugin.js'
+import {associationSystem, associationTool} from '../src/association-prompt.js'
 import {StoreError} from '../src/store.js'
 import {defaults, errors, InputError, parser} from '../src/validation.js'
 import {query} from '../src/query.js'
@@ -19,7 +21,7 @@ export async function promptReview() {
   }).map(tool => [tool.name, tool.run]))
   const tool = toolMap(example)
   const active = {'分区': '活跃'}
-  const id = {op: 'eq', '值': 'mem:1'}
+  const id = ['mem:1']
   const searchErrors = agentTools({search: input => query(input, parser(defaults.zone), defaults)})
     .find(entry => entry.name === 'memory_search')
   const correctiveExamples = await Promise.all([
@@ -27,10 +29,13 @@ export async function promptReview() {
     {'分区': '当前'},
     {...active, '搜索范围': {'系统.记忆编号': id}},
     {...active, '搜索范围': {'系统': {'记忆编号': id}}},
-    {...active, '搜索范围': {'记忆编号': id, id}},
+    {...active, '搜索范围': {id}},
     {...active, '搜索范围': {'原文位置': id}},
     {...active, '匹配词条': {'来源会话': {'值': '合成'}}},
     {...active, '搜索范围': {'创建时间': id}},
+    {...active, '搜索范围': {'创建时工作目录': id}},
+    {...active, '搜索范围': {'场景': {op: 'eq', '值': '合成'}}},
+    {...active, '搜索范围': {'记忆编号': 'mem:1'}},
     active,
   ].map(input => searchErrors.run(input)))
   const variables = {
@@ -44,17 +49,17 @@ export async function promptReview() {
     location: 'location 为参数字段路径，开放键用序号表示。',
     reference: 'id 为调用方标为已在上下文中可见的编号。',
     source: 'source 为创建位置索引 JSON，含 sessionId 和 seq 或起止 seq。',
-    heading: '完整记忆的固定数据标记。',
-    contentLine: 'key 和 value 分别为词条名和值的 JSON，逐行连接。',
+    heading: '含正文的输出块使用一次的固定数据标记。',
+    contentLine: 'key 和 value 为词条名和值，使用中文冒号连接，必要时使用 JSON 引号。同键多值优先用行内序号。',
     management: 'status 为启用状态，partition 为分区，presentation 为呈现方式。',
-    system: 'createdAt 为 ISO 时间，cwd 为 JSON 路径或缺省文案，readiness 为向量状态。',
-    memory: 'heading、content、system、source 为对应子模板输出，id 为记忆编号，relevance 为可选换行和得分，management 为详情读取时才附带的管理行。',
+    system: 'createdAt 为 ISO 时间，sessionId 为已存来源会话或缺省文案，cwd 为路径或缺省文案，readiness 为向量状态。',
+    memory: 'content、system、source 为对应子模板输出，id 为记忆编号，relevance 为可选换行和得分，management 为详情读取时才附带的管理行。',
   }
   return [
     '# JMem agent可见提示词审阅（待老大确认）',
     '# JMem agent 可见提示词审阅',
-    '由 `npm run prompts` 从实现导出。示例仅使用合成数据。当前目录未接宿主，系统原则是供宿主装配的正式导出正文，工具描述与输出可通过库入口执行。关联整理、dreaming、常驻注入与反馈还没有实现，因此没有对应提示。',
-    '## 系统原则\n\n来源 `src/agent.js#systemPrinciples`。供未来宿主装配系统提示时提供短行为原则。',
+    '由 `npm run prompts` 从实现导出。示例仅使用合成数据。DSH 插件已实现常驻注入和压缩后的关联整理与启用，相关提示见下文。流程已在官方 DSH 宿主上用受控 provider 验证，自定义 CLI profile 也已验证工具注册和合成创建。完整 dreaming 与反馈尚未实现，真实模型效果尚未验证。',
+    '## 系统原则\n\n来源 `src/agent.js#systemPrinciples`。由 `src/dsh-plugin.js` 通过 DSH PromptSection 装配为短行为原则。',
     code(systemPrinciples),
     '## 工具定义与全部参数\n\n来源 `src/agent.js#definitions`，导出入口 `agentTools`。宿主注册时使用。描述内动态拼接类型格式、保留键与受支持系统字段，以下为最终全文。',
     ...Object.entries(definitions).flatMap(([name, definition]) => ['### ' + name, code(JSON.stringify(definition, null, 2), 'json')]),
@@ -72,10 +77,14 @@ export async function promptReview() {
     ]),
     '## 状态与记忆模板\n\n来源 `src/agent.js#templates`，运行入口 `renderMemory`、`renderError` 及 `agentTools` 的创建和搜索处理器。搜索结果之间以两个换行连接。',
     ...Object.entries(templates).flatMap(([name, value]) => ['### ' + name, variables[name], code(value)]),
+    '### DSH 常驻与关联整理\n\n来源 `src/dsh-plugin.js`。records 为完整已选记忆。压缩前文在关联整理提示之前，检索结果接在提示之后。闲置补办提供本批待整理记忆。维护词条只在关联整理调用中提供，宿主仅接受合法追加。',
+    code(residentTemplate), code(associationSystem), code(idleAssociationInput), code(associationCandidates),
+    code(JSON.stringify(associationTool, null, 2), 'json'),
+    code(Object.values(notices).join('\n')),
     '## 合成渲染示例',
     '### 创建与向量就绪', code(await tool.memory_create({'内容': example.content})),
     '### 创建与待补算', code(await toolMap({...example, ready: false}).memory_create({'内容': example.content})),
-    '### 搜索为空', code(await tool.memory_search({'分区': '活跃', '搜索范围': {'场景': {op: 'eq', '值': '合成演练'}}})),
+    '### 搜索为空', code(await tool.memory_search({'分区': '活跃', '搜索范围': {'场景': ['合成演练']}})),
     '### 搜索结果与低相关', code(renderMemory({...example, score: 0.21875, low: true})),
     '### 已可见编号', code(renderMemory({id: example.id})),
     '### 按编号读取详情', code(await tool.memory_read({'记忆编号': example.id})),

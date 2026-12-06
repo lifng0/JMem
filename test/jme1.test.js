@@ -8,8 +8,8 @@ import {fixture} from './fixtures.js'
 import {searchFixture} from './jme1-fixture.js'
 import {legacyDatabase} from './legacy-sqlite.js'
 
-const eq = value => ({op: 'eq', '值': value})
-const bounds = (...inclusion) => ({in: inclusion})
+const exact = value => [value]
+const intervalsOf = (...intervals) => intervals
 const day = date => 'time:2026-' + date
 const active = {'分区': '活跃'}
 const ids = result => result.structuredSearch.results.map(row => row.id)
@@ -52,99 +52,143 @@ test('JME-1 工具黑盒执行批准示例，固定系统身份使用路径与�
   assert.ok(accepts(schema, searchExample))
   const executed = await call('memory_search', searchExample)
   assert.match(executed.rawToolOutput, /mem:1\n相关分 1\.000/u)
-  assert.deepEqual(ids(executed), ['mem:1', 'mem:3', 'mem:2', 'mem:4'])
-  const cwd = await call('memory_search', {...active, '匹配词条': {'cwd': {'值': 'path:F:/Github/JMem'}}})
-  assert.deepEqual(ids(cwd), ['mem:1', 'mem:7', 'mem:3', 'mem:2'])
+  assert.deepEqual(ids(executed), ['mem:1', 'mem:3'])
+  const cwd = await call('memory_search', {...active, '匹配词条': {'创建时工作目录': {'值': 'path:F:/Github/JMem'}}})
+  assert.deepEqual(ids(cwd).slice(0, 3), ['mem:1', 'mem:7', 'mem:3'])
   assert.equal(cwd.structuredSearch.results[2].score, 6 / 7)
-  const when = await call('memory_search', {...active, '匹配词条': {'created_at': {'值': day('11-01')}}})
+  const when = await call('memory_search', {...active, '匹配词条': {'创建时间': {'值': day('11-01')}}})
   const third = when.structuredSearch.trace.scores.find(row => row.id === 'mem:3')
   assert.equal(third.terms[0].operands[0].key, '创建时间')
   assert.equal(third.score, 7 / 8)
-  const id = await call('memory_search', {...active, '匹配词条': {'id': {'值': 'mem:1'}}})
+  const id = await call('memory_search', {...active, '匹配词条': {'记忆编号': {'值': 'mem:1'}}})
   assert.equal(id.structuredSearch.results.find(row => row.id === 'mem:2').score, 0)
   const created = await call('memory_create', {'内容': {'场景': '合成新写入'}})
-  assert.match(created.rawToolOutput, /mem:8.*待启用/u)
-  assert.match((await call('memory_read', {'记忆编号': 'mem:8'})).rawToolOutput, /合成新写入/u)
-  assert.deepEqual(ids(await call('memory_search', {...active, '搜索范围': {'id': eq('mem:8')}})), [])
+  assert.match(created.rawToolOutput, /mem:12.*待启用/u)
+  assert.match((await call('memory_read', {'记忆编号': 'mem:12'})).rawToolOutput, /合成新写入/u)
+  assert.deepEqual(ids(await call('memory_search', {...active, '搜索范围': {'记忆编号': exact('mem:12')}})), [])
 })
 
 test('JME-1 同一创建时间条件多段 OR，外层条件 AND，库时区与分区交集', async t => {
   const {call} = await searchFixture(t)
-  const intervals = {'创建时间': bounds([day('11-01'), day('11-02')], [day('11-03'), day('11-04')])}
+  const intervals = {'创建时间': intervalsOf([day('11-01'), day('11-02')], [day('11-03'), day('11-04')])}
   const scope = input => call('memory_search', input)
   assert.deepEqual(ids(await scope({...active, '搜索范围': intervals})), ['mem:3', 'mem:1'])
-  assert.deepEqual(ids(await scope({'分区': '所有区', '搜索范围': {...intervals, '场景': eq('项目讨论')}})), ['mem:1', 'mem:5'])
-  assert.deepEqual(ids(await scope({...active, '搜索范围': {...intervals, 'partition': eq('历史')}})), [])
-  assert.deepEqual(ids(await scope({'分区': '所有区', '搜索范围': {...intervals, '分区': eq('历史')}})), ['mem:5'])
-  assert.deepEqual(ids(await scope({...active, '搜索范围': {'id': eq('mem:5')}})), [])
+  assert.deepEqual(ids(await scope({'分区': '所有区', '搜索范围': {...intervals, '场景': exact('项目讨论')}})), ['mem:1', 'mem:5'])
+  assert.deepEqual(ids(await scope({'分区': '历史', '搜索范围': intervals})), ['mem:5'])
+  assert.deepEqual(ids(await scope({...active, '搜索范围': {'记忆编号': ['mem:5', 'mem:6']}})), [])
   assert.deepEqual(ids(await scope({...active, '搜索范围': {
-    created_at: bounds(['time:2026-10-31T16:00:00Z', 'time:2026-10-31T16:00:01Z']),
+    '创建时间': [['time:2026-10-31T16:00:00Z', 'time:2026-10-31T16:00:01Z']],
   }})), ['mem:1'])
-  assert.deepEqual(ids(await scope({...active, '搜索范围': {'内容': eq('开放键'), '系统': eq('开放键')}})), ['mem:4'])
+  assert.deepEqual(ids(await scope({...active, '搜索范围': {'内容': exact('开放键'), '系统': exact('开放键')}})), ['mem:4'])
 })
 
 test('JME-1 未知前缀键按开放内容保存、读取与搜索', async t => {
   const {call, db} = await searchFixture(t)
   const schema = agentTools().find(tool => tool.name === 'memory_search').parameters
-  const content = {'系统.自定义标签': '合成前缀键正文', '内容.观察': '合成观察正文'}
-  assert.match((await call('memory_create', {'内容': content})).rawToolOutput, /mem:8.*待启用/u)
-  assert.match((await call('memory_read', {'记忆编号': 'mem:8'})).rawToolOutput, /系统\.自定义标签.*合成前缀键正文/u)
+  const content = {'系统.自定义标签': '合成前缀键正文', '内容.观察': '合成观察正文', 'category': 'synthetic'}
+  assert.match((await call('memory_create', {'内容': content})).rawToolOutput, /mem:12.*待启用/u)
+  assert.match((await call('memory_read', {'记忆编号': 'mem:12'})).rawToolOutput, /系统\.自定义标签.*合成前缀键正文/u)
   // Activation is fixture-only. These are real tool calls before and after it.
-  const scope = {...active, '搜索范围': Object.fromEntries(Object.entries(content).map(([key, value]) => [key, eq(value)]))}
+  const scope = {...active, '搜索范围': Object.fromEntries(Object.entries(content).map(([key, value]) => [key, exact(value)]))}
   assert.ok(accepts(schema, scope))
   assert.deepEqual(ids(await call('memory_search', scope)), [])
-  db[internal].activate('mem:8')
+  db[internal].activate('mem:12')
   const found = await call('memory_search', scope)
-  assert.deepEqual(ids(found), ['mem:8'])
+  assert.deepEqual(ids(found), ['mem:12'])
   assert.match(found.rawToolOutput, /系统\.自定义标签.*合成前缀键正文/u)
   const match = {...scope, '匹配词条': {'系统.自定义标签': {'值': content['系统.自定义标签']}}}
   assert.ok(accepts(schema, match))
   const result = await call('memory_search', match)
   assert.equal(result.structuredSearch.trace.lanes[0].system, false)
-  assert.deepEqual(ids(result), ['mem:8'])
+  assert.deepEqual(ids(result), ['mem:12'])
 })
 
-test('JME-1 旧形状、重复别名、非法区间和不可搜索系统词条会脱敏拒绝', async t => {
+test('来源会话三项 OR、跨字段 AND 和显式来源呈现', async t => {
+  const {call} = await searchFixture(t)
+  const scope = {'分区': '活跃', '搜索范围': {
+    '来源会话': ['synthetic-a', 'synthetic-b', 'synthetic-c'],
+    '创建时间': [['time:2026-11-01', 'time:2026-11-05']],
+  }}
+  const results = await call('memory_search', scope)
+  assert.deepEqual(ids(results), ['mem:3', 'mem:2', 'mem:1'])
+  for (const id of scope['搜索范围']['来源会话']) assert.ok(results.rawToolOutput.includes('来源会话 ' + id))
+  scope['搜索范围']['来源会话'] = ['synthetic-b']
+  assert.deepEqual(ids(await call('memory_search', scope)), ['mem:2'])
+  const noSource = await call('memory_search', {...active, '搜索范围': {'记忆编号': ['mem:4']}})
+  assert.match(noSource.rawToolOutput, /来源会话 未记录.*\n溯源 · 未记录/u)
+  assert.match((await call('memory_read', {'记忆编号': 'mem:1'})).rawToolOutput, /来源会话 synthetic-a/u)
+  assert.match((await call('memory_read', {'记忆编号': 'mem:4'})).rawToolOutput, /来源会话 未记录/u)
+})
+
+test('目录完整组件与根隔离，内容时间可多段，精确列表保留类型', async t => {
   const {call} = await searchFixture(t)
   const schema = agentTools().find(tool => tool.name === 'memory_search').parameters
-  const cases = [
-    [{...active, '模糊条件': {}}, /改用匹配词条/u],
-    [{...active, '搜索范围': {'系统': {'id': eq('mem:1')}}}, /去掉系统\/内容分组/u],
-    [{...active, '匹配词条': {'内容': {'场景': {'值': 'secret-synthetic'}}}}, /去掉系统\/内容分组/u],
-    [{...active, '匹配词条': {'系统.id': {'值': 'secret-synthetic'}}}, /去掉系统\./u],
-    ...['系统.记忆编号', '系统.原文位置', '系统.source', '系统.好评率', '系统.approval_rate'].map(key =>
-      [{...active, '搜索范围': {[key]: eq('secret-synthetic')}}, /去掉系统\./u]),
-    [{...active, '搜索范围': {'id': eq('mem:1'), '记忆编号': eq('mem:1')}}, /只能使用一个名称/u],
-    [{...active, '匹配词条': {'cwd': {'值': 'path:F:/A'}, '创建时工作目录': {'值': 'path:F:/A'}}}, /只能使用一个名称/u],
-    ...['source', '原文位置', 'approval_rate', '好评率'].map(key =>
-      [{...active, '搜索范围': {[key]: eq('secret-synthetic')}}, /不支持搜索/u]),
-    [{...active, '匹配词条': {'session_id': {'值': 'secret-synthetic'}}}, /仅支持搜索范围/u],
-    [{...active, '搜索范围': {'创建时间': eq(day('11-01'))}}, /仅支持 in 区间列表/u],
-    [{...active, '搜索范围': {'创建时间': {op: 'range', '值': [day('11-01'), day('11-02')]}}}, /仅支持 in 区间列表/u],
-    [{...active, '搜索范围': {'创建时间': {in: [day('11-01'), day('11-02')]}}}, /\.in\[0\]/u],
-    [{...active, '搜索范围': {'创建时间': bounds([null, day('11-02')])}}, /\.in\[0\]/u],
-    [{...active, '搜索范围': {'创建时间': bounds([day('11-01')])}}, /\.in\[0\]/u],
-    [{...active, '搜索范围': {'cwd': {op: 'range', '值': [day('11-01'), day('11-02')]}}}, /参数无效/u],
-    [{...active, '搜索范围': {}, '匹配词条': {}}, /至少填写一个条件/u],
-    [{...active, '搜索范围': {'id': eq('mem:1')}, '匹配词条': null}, /匹配词条/u],
-    [{...active, '搜索范围': {'id': eq(['mem:1'])}}, /参数无效/u],
-    [{...active, '匹配词条': {'场景': {'值': []}}}, /参数无效/u],
-    [{...active, '匹配词条': {'场景': {'值': '合成', '权重': 0}}}, /参数无效/u],
-    [{...active, '返回条数': 0, '搜索范围': {'id': eq('mem:1')}}, /返回条数/u],
-    [{...active, 'secret-synthetic': true}, /搜索参数/u],
-    [{'分区': '当前', '搜索范围': {'id': eq('mem:1')}}, /改用活跃/u],
-  ]
-  for (const [input, reason] of cases) {
-    assert.ok(!accepts(schema, input), JSON.stringify(input))
-    const result = await call('memory_search', input)
-    assert.equal(result.structuredSearch, undefined)
-    assert.match(result.rawToolOutput, reason)
-    assert.doesNotMatch(result.rawToolOutput, /secret-synthetic/u)
+  const scope = async (key, value) => {
+    const input = {...active, '搜索范围': {[key]: value}}
+    assert.ok(accepts(schema, input))
+    return ids(await call('memory_search', input))
   }
-  // Endpoint ordering and calendar validation remain runtime checks.
-  for (const value of [bounds([day('11-04'), day('11-01')]), bounds([day('11-01'), day('11-01')]),
-    bounds([day('11-31'), day('12-01')]), bounds([day('11-01T09:00:00'), day('12-01')])]) {
-    assert.match((await call('memory_search', {...active, '搜索范围': {'创建时间': value}})).rawToolOutput, /参数无效/u)
+  assert.deepEqual(await scope('创建时工作目录', {'包含子目录': ['path:F:/Foo/']}), ['mem:9', 'mem:8'])
+  assert.deepEqual(await scope('创建时工作目录', {'精确': ['path:F:/Foo', 'path:G:/Foo']}), ['mem:11', 'mem:8'])
+  assert.deepEqual(await scope('创建时工作目录', {'包含子目录': ['path:f:/Foo']}), [])
+  assert.deepEqual(await scope('事件时间', {'时间段': [
+    [day('11-01T12:00:00+08:00'), day('11-01T13:00:00+08:00')], [day('12-01'), day('12-02')],
+  ]}), ['mem:3'])
+  assert.deepEqual(await scope('事件时间', {'时间段': [[day('10-31'), day('11-01')]]}), [])
+  assert.deepEqual(await scope('事件时间', ['2026-11-01']), [])
+  assert.deepEqual(await scope('事件时间', ['mem:1', 'time:2026-11-01']), ['mem:3'])
+})
+
+test('旧接口、保留名及非法参数脱敏拒绝，形状与运行时边界明确', async t => {
+  const {call} = await searchFixture(t)
+  const schema = agentTools().find(tool => tool.name === 'memory_search').parameters
+  assert.deepEqual(Object.keys(schema.properties['搜索范围'].properties),
+    ['记忆编号', '来源会话', '创建时间', '创建时工作目录'])
+  assert.deepEqual(Object.keys(schema.properties['匹配词条'].properties),
+    ['记忆编号', '创建时间', '创建时工作目录'])
+  assert.doesNotMatch(JSON.stringify(schema), /"\$(?:ref|defs)"|"allOf"/u)
+  const range = value => ({...active, '搜索范围': value})
+  const match = value => ({...active, '匹配词条': value})
+  const shapeFailures = [
+    [{...active, '模糊条件': {}}, /改用匹配词条/u],
+    [range({'系统': {'记忆编号': ['mem:1']}}), /去掉系统或内容分组/u],
+    [match({'内容': {'场景': {'值': 'secret-synthetic'}}}), /去掉系统或内容分组/u],
+    [range({'创建时间': {in: [[day('11-01'), day('11-02')]]}}), /填写|请填区间列表/u],
+    [range({'场景': {op: 'eq', '值': 'secret-synthetic'}}), /精确值列表或时间段/u],
+    [range({'记忆编号': 'mem:1'}), /非空列表/u],
+    [range({'来源会话': [' ']}), /参数无效/u],
+    [range({'创建时间': [[null, day('11-02')]]}), /参数无效/u],
+    [range({'创建时间': [[day('11-01')]]}), /参数无效/u],
+    [range({'创建时工作目录': {'精确': ['path:F:/Foo'], '包含子目录': ['path:F:/Foo']}}), /目录请选择/u],
+    [range({'创建时工作目录': {'精确': ['secret-synthetic']}}), /参数无效/u],
+    [{...active, '搜索范围': {}, '匹配词条': {}}, /至少填写一个条件/u],
+    [{...range({'记忆编号': ['mem:1']}), '匹配词条': null}, /匹配词条/u],
+    [match({'场景': {'值': []}}), /参数无效/u],
+    [match({'场景': {'值': '合成', '权重': 0}}), /参数无效/u],
+    [{...range({'记忆编号': ['mem:1']}), '返回条数': 0}, /返回条数/u],
+    [{...active, 'secret-synthetic': true}, /搜索参数/u],
+    [{...range({'记忆编号': ['mem:1']}), '分区': '当前'}, /改用活跃/u],
+  ]
+  const semanticFailures = [
+    ...['系统.id', '系统.记忆编号', '系统.原文位置', '系统.approval_rate'].map(key =>
+      [range({[key]: ['secret-synthetic']}), /直接填写受支持的中文系统字段名/u]),
+    ...['id', 'created_at', 'source', 'session_id', 'cwd', 'approval_rate', 'partition', 'status', 'presentation'].map(key =>
+      [range({[key]: ['secret-synthetic']}), /系统字段请使用受支持的中文名/u]),
+    ...['原文位置', '好评率', '启用状态', '分区', '呈现方式'].map(key =>
+      [range({[key]: ['secret-synthetic']}), /此保留字段不支持搜索/u]),
+    [match({'来源会话': {'值': 'secret-synthetic'}}), /仅支持搜索范围/u],
+    ...[[day('11-04'), day('11-01')], [day('11-01'), day('11-01')],
+      [day('11-31'), day('12-01')], [day('11-01T09:00:00'), day('12-01')]].map(pair =>
+      [range({'创建时间': [pair]}), /参数无效/u]),
+  ]
+  for (const [expected, cases] of [[false, shapeFailures], [true, semanticFailures]]) {
+    for (const [input, reason] of cases) {
+      assert.equal(accepts(schema, input), expected, JSON.stringify(input))
+      const result = await call('memory_search', input)
+      assert.equal(result.structuredSearch, undefined)
+      assert.match(result.rawToolOutput, reason)
+      assert.doesNotMatch(result.rawToolOutput, /secret-synthetic/u)
+    }
   }
 })
 
@@ -176,8 +220,8 @@ test('JME-1 旧版磁盘数据库事务迁移、重开幂等、待补向量及�
     rows: before.rows.map(row => ({...row, partition: row.partition === '当前' ? '活跃' : row.partition}))})
   const reopened = data.open()
   assert.deepEqual(disk(), migrated)
-  assert.equal((await reopened.search({...active, '搜索范围': {'id': eq('mem:3')}})).results[0].id, 'mem:3')
-  assert.deepEqual((await reopened.search({'分区': '所有区', '搜索范围': {'id': eq('mem:5')}})).results, [])
+  assert.equal((await reopened.search({...active, '搜索范围': {'记忆编号': exact('mem:3')}})).results[0].id, 'mem:3')
+  assert.deepEqual((await reopened.search({'分区': '所有区', '搜索范围': {'记忆编号': exact('mem:5')}})).results, [])
   assert.equal((await reopened.retry('mem:5')).ready, true)
   assert.deepEqual((await reopened.append('mem:3', {'笔记': '合成追加'}, 'synthetic-old-token')).content,
     {'笔记': ['合成旧库', '合成追加']})

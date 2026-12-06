@@ -1,79 +1,75 @@
-import {fields} from './validation.js'
-import {obsoleteSystemKeys, partitions, systemTypes} from './query.js'
+import {partitions} from './query.js'
 
 export const searchExample = {
   '分区': '活跃',
-  '搜索范围': {'创建时间': {in: [['time:2026-11-01', 'time:2026-12-01']]}},
+  '搜索范围': {
+    '来源会话': ['synthetic-a', 'synthetic-b', 'synthetic-c'],
+    '创建时间': [['time:2026-11-01', 'time:2026-12-01']],
+    '创建时工作目录': {'包含子目录': ['path:F:/Github/JMem']},
+  },
   '匹配词条': {
     '场景': {'值': '项目讨论'},
     '沟通偏好': {'值': '先给判断再讲取舍', '权重': 2},
-    '创建时工作目录': {'值': 'path:F:/Github/JMem'},
   },
   '返回条数': 5,
 }
 const object = (properties, required = []) => ({type: 'object', properties, required, additionalProperties: false})
-const string = {type: 'string', minLength: 1, pattern: '\\S'}
-const typed = {
-  text: string, mem: {...string, pattern: '^mem:[1-9][0-9]*$'},
-  time: {...string, pattern: '^time:'}, path: {...string, pattern: '^path:(?:[A-Za-z]:)?/'},
-}
+const string = {type: 'string', pattern: '\\S'}
+const mem = {...string, pattern: '^mem:[1-9][0-9]*$'}
+const time = {...string, pattern: '^time:'}
+const path = {...string, pattern: '^path:(?:[A-Za-z]:)?/'}
 const list = items => ({type: 'array', minItems: 1, items})
-const pair = items => ({...list(items), minItems: 2, maxItems: 2})
-function hard(value, open = false) {
-  const operations = [
-    ['eq', value], ['in', list(value)], ...(open ? [['range', pair(typed.time)]] : []),
-  ]
-  return {anyOf: operations.map(([op, operand]) =>
-    object({op: {const: op}, '值': operand}, ['op', '值']))}
+const example = (description, value) => description + '\n例：' + JSON.stringify(value)
+const on = 'time:2026-11-01'
+const until = 'time:2026-11-02'
+const folder = 'path:F:/Github/JMem'
+const interval = {
+  ...list({...time, description: example('填写查询端点，日期按库时区当日开始，具体时刻须带时区。', on)}),
+  minItems: 2, maxItems: 2,
+  description: example('用完整的双端点限制时间，先填下界，再填更晚的上界。含下界、不含上界。', [on, until]),
 }
-const match = value => object({
-  '值': {anyOf: [value, list(value)]}, '权重': {type: 'number', exclusiveMinimum: 0},
-}, ['值'])
-const fieldDescriptions = {
-  '记忆编号': '稳定编号（mem）',
-  '创建时间': '记忆写入时间（time）',
-  '创建时工作目录': '创建来源目录（path）',
-  '来源会话': '来源会话标识（文本）',
-  '启用状态': '记忆启用状态（文本）',
-  '分区': '存储分区（文本），与外层分区取交集',
-  '呈现方式': '管理呈现方式（文本）',
-}
-function conditions(fuzzy, description) {
-  const properties = {}
-  const aliasExclusions = []
-  for (const [key, alias] of Object.entries(fields)) {
-    const type = Object.hasOwn(systemTypes, key) ? systemTypes[key] : undefined
-    let field = false
-    if (type && (!fuzzy || type !== 'text')) {
-      const value = key === '分区' ? {...string, enum: partitions.slice(0, 2)}
-        : key === '启用状态' ? {...string, enum: ['待启用', '已启用']} : typed[type]
-      const intervals = !fuzzy && key === '创建时间'
-      const schema = fuzzy ? match(value) : intervals
-        ? object({in: list(pair(typed.time))}, ['in']) : hard(value)
-      field = {...schema, description: fieldDescriptions[key] +
-        (intervals ? '，仅 in 区间列表。' : fuzzy ? '，支持匹配。' : '，eq/in。')}
-    }
-    properties[key] = field
-    properties[alias] = field === false ? false : {...field, description: key + '的别名。' + field.description}
-    if (field !== false) aliasExclusions.push({not: {required: [key, alias]}})
-  }
-  return {
-    type: 'object', description, properties,
-    propertyNames: {...string, not: {enum: obsoleteSystemKeys}},
-    allOf: aliasExclusions, additionalProperties: fuzzy ? match(string) : hard(string, true),
-  }
-}
+const intervals = list(interval)
+const directories = {anyOf: ['精确', '包含子目录'].map(op => object({
+  [op]: {...list(path), description: example(op === '精确'
+    ? '筛选工作目录完全相同的记录。填写绝对路径列表，任一项命中即可。'
+    : '筛选目录自身及其后代。填绝对路径列表，按路径根和完整组件比较，任一项命中即可。', [folder])},
+}, [op]))}
+const match = (value, description, sample) => ({
+  ...object({
+    '值': {anyOf: [value, list(value)], description: example('用于比较的值，可写单个或列表。列表中不同的查询原值各自取最佳再平均，可复用同一已存值。', sample)},
+    '权重': {type: 'number', exclusiveMinimum: 0, description: example('可选。用有限正数表示相对重要性，默认 1。', 2)},
+  }, ['值']),
+  description: example(description + ' 每条填值，可加权重。', {'值': sample}),
+})
+export const matchingGuide = '匹配用于相似查找和排序。每个词条填 {值,权重?}，如 {"场景":{"值":"项目讨论"}}。普通文本按键和值的相似程度比较，不要求文字完全相同。专用类型各按其规则比较。系统编号、创建时间、目录只比较对应字段。值可单个或列表。完全相同的查询原值先去重，再逐值取最佳匹配后平均，可复用同一已存值，无需全部命中。重复填值不会增加重要性，需要调整重要性时用权重。跨类型不匹配，缺失计零，额外内容不扣分。权重为有限正数，默认 1。相关分不是概率。'
+const conditions = (properties, additionalProperties, description) => ({
+  type: 'object', description, properties, propertyNames: string, additionalProperties,
+})
 export function searchParameters(types) {
   return {
     ...object({
       '分区': {type: 'string', enum: partitions,
-        description: '活跃优先检索，可含近期记录、上层指引、多版本、冲突和未核验信息。分区不保证为真或最终结论。历史保留有追溯价值的旧决策、过程及经历，仍可检索。历史不代表错误或无用。不按创建早晚机械分区，也不按最新创建覆盖事实。需兼顾或不确定时选所有区。'},
-      '搜索范围': conditions(false,
-        '可选，各字段未填不限，已填条件全部同时满足。直接按键填写。eq 精确单值，in 任一成员，range 仅内容时间且含下界、不含上界。系统创建时间用 in 列出一个或多个递增的双端点区间，各段左闭右开，满足任一段即可。'),
-      '匹配词条': conditions(true, '可选。直接按键填写。每条填值，可填正数权重，默认 1。列表各成员独立匹配后平均。'),
-      '返回条数': {type: 'integer', minimum: 1, description: '省略使用库配置默认条数，须在库配置上限内。'},
+        description: '活跃优先检索，可含多版本、冲突和未核验信息。分区不保证为真或最终结论。历史保留有追溯价值的旧过程，仍可检索。历史不代表错误或无用。不按创建早晚机械分区，也不按最新创建覆盖事实。一般先填活跃，查过程用历史，兼顾或不确定填所有区。例："活跃"。'},
+      '搜索范围': conditions({
+        '记忆编号': {...list(mem), description: example('按稳定编号限制范围。填写编号列表，单项也用列表。', ['mem:1'])},
+        '来源会话': {...list(string), description: example('按已知会话标识限制来源。填写非空文本列表，单项也用列表。', ['synthetic-a'])},
+        '创建时间': {...intervals, description: example('按写入时间筛选。直接填双端点区间列表，多段任选。', [[on, until]])},
+        '创建时工作目录': {...directories, description: example('按写入来源目录筛选，精确或包含子目录二选一。后者也含目录自身。', {'包含子目录': [folder]})},
+      }, {
+        description: example('用开放键筛内容。填精确值列表，按类型相等；也可填时间段对象，日期级内容与区间相交即命中。', ['项目讨论']),
+        anyOf: [list(string), object({'时间段': {
+          ...intervals, description: example('按事件等内容时间筛选，填写双端点区间列表，多段任选。', [[on, until]]),
+        }}, ['时间段'])],
+      }, example('可选，直接按键填写，未填不限，已填字段同时满足。硬筛不计分。同字段列表或多区间任一项命中即可，单项也用列表。只填范围时默认按写入时间从新到旧，同时间按编号升序；库可配置从旧到新。', {'记忆编号': ['mem:1']})),
+      '匹配词条': conditions({
+        '记忆编号': match(mem, '比较记忆编号身份，同一个编号才匹配。', 'mem:1'),
+        '创建时间': match(time, '按写入时间的距离比较。填写日期或带时区的时刻。', on),
+        '创建时工作目录': match(path, '按路径根和共同组件比较结构接近程度。填写绝对路径。', folder),
+      }, match(string, '按开放内容词条查找。普通文本按键和值的相似程度比较，不要求文字完全相同。键名按实际含义自选。', '项目讨论'),
+      example('可选。直接按键填写。' + matchingGuide, {'场景': {'值': '项目讨论'}})),
+      '返回条数': {type: 'integer', minimum: 1, description: example('限制返回记录数，填正整数。省略使用库默认条数，须在配置上限内。', 5)},
     }, ['分区']),
-    description: types + '搜索范围与匹配词条至少填一个有效条件。系统字段可用中文名或其内部别名，每个条件表内仅选其一。原文位置与好评率不支持搜索。已知系统字段拒绝旧的系统.前缀，未知后缀仍按普通内容键处理。',
+    description: example(types + '填分区，范围或匹配至少填一条。开放内容键按实际含义自选，系统条件使用列出的中文字段。运行时校验日期、区间和保留名。以下示例均为合成演示。', {'分区': '活跃', '搜索范围': {'记忆编号': ['mem:1']}}),
     anyOf: ['搜索范围', '匹配词条'].map(name => ({required: [name], properties: {[name]: {minProperties: 1}}})),
   }
 }

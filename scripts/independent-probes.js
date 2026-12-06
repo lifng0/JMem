@@ -6,8 +6,8 @@ import {fixture} from '../test/fixtures.js'
 
 const toolMap = db => Object.fromEntries(agentTools(db).map(tool => [tool.name, tool.run]))
 const fuzzy = key => ({'分区': '活跃', '匹配词条': {[key]: {'值': '合成共同值'}}})
-const hard = (key, op, value) => ({
-  '分区': '活跃', '搜索范围': {[key]: {op, '值': value}},
+const hard = (key, value) => ({
+  '分区': '活跃', '搜索范围': {[key]: value},
 })
 
 async function cutoffProbe() {
@@ -61,10 +61,10 @@ async function boundaryProbe() {
     const [day, instant] = await Promise.all(inputs.map(content => db.create(content)))
     for (const row of [day, instant]) db[internal].activate(row.id)
     const queries = {
-      id: hard('记忆编号', 'eq', 'mem:2'),
-      time: {'分区': '活跃', '搜索范围': {'创建时间': {in: [[lower, upper]]}}},
-      event: hard('事件时间', 'eq', upper),
-      range: hard('事件时间', 'range', [lower, upper]),
+      id: hard('记忆编号', ['mem:2']),
+      time: {'分区': '活跃', '搜索范围': {'创建时间': [[lower, upper]]}},
+      event: hard('事件时间', [upper]),
+      range: hard('事件时间', {'时间段': [[lower, upper]]}),
     }
     const results = {}
     for (const [key, query] of Object.entries(queries)) {

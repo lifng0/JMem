@@ -1,0 +1,22 @@
+{
+  "steps": [
+    {"user":"合成记录旧项目约定","padding":100},
+    {"compact":true},
+    {"user":"继续检查"},
+    {"residents":["mem:1"]},
+    {"user":"合成记录新项目约定","padding":100},
+    {"compact":true},
+    {"user":"找回更新后项目约定"}
+  ],
+  "replies": [
+    {"tool":"memory_create","input":{"内容":{"场景":"合成项目","约定":"旧版蓝色"}}},
+    {"text":"已记录"},
+    {"tool":"memory_read","input":{"记忆编号":"mem:1"}},
+    {"text":"检查完毕"},
+    {"tool":"memory_create","input":{"内容":{"场景":"合成项目","约定":"新版绿色"}}},
+    {"text":"已记录新版"},
+    {"tool":"memory_search","input":{"分区":"活跃","搜索范围":{"记忆编号":["mem:2"]}}},
+    {"text":"依据工具结果，更新后为新版绿色。"}
+  ],
+  "associations":[{"calls":[{"记忆编号":"mem:2","操作":"追加","键":"更新旧约定","值":"mem:1"}]}]
+}

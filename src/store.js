@@ -81,6 +81,17 @@ export function openMemory({directory, agentId, embedding, config: options}) {
   try {
     transaction(() => {
       db.exec(`
+        CREATE TABLE IF NOT EXISTS maintenance (
+          memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+          origin TEXT, batch TEXT,
+          phase TEXT NOT NULL DEFAULT 'waiting'
+        );
+        CREATE TABLE IF NOT EXISTS maintenance_cursors (
+          lane TEXT PRIMARY KEY, memory_id INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_checkpoints (
+          session TEXT NOT NULL, checkpoint TEXT NOT NULL, visible TEXT NOT NULL, PRIMARY KEY(session, checkpoint)
+        );
         CREATE TABLE IF NOT EXISTS settings (
           singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
           agent TEXT NOT NULL, model TEXT NOT NULL, zone TEXT NOT NULL,
@@ -139,14 +150,15 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       for (const value of values(field, parse, key)) insert.run(id, key, 'value', value.raw, value.type)
     }
   }
-  async function vectorsFor(client, method, texts) {
+  async function vectorsFor(client, method, texts, signal) {
     if (!texts.length) return []
     const dimensions = client.dimensions
-    const vectors = await client[method](texts)
+    const vectors = await client[method](texts, signal)
     if (!Array.isArray(vectors) || vectors.length !== texts.length) throw new StoreError('EMBEDDING')
     return Array.from(vectors, vector => normalize(vector, dimensions))
   }
-  async function retry(id) {
+  async function retry(id, signal) {
+    signal?.throwIfAborted()
     const client = adapter
     const expected = model
     const pending = transaction(() => {
@@ -157,10 +169,11 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     }, false)
     let vectors
     try {
-      vectors = await vectorsFor(client, 'embedDocuments', pending.map(row => row.raw))
+      vectors = await vectorsFor(client, 'embedDocuments', pending.map(row => row.raw), signal)
     } catch {
       return read(id)
     }
+    signal?.throwIfAborted()
     return transaction(() => {
       assertModel()
       if (expected !== model) throw new StoreError('MODEL')
@@ -170,16 +183,17 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       return read(id)
     })
   }
-  async function prepareCommitted(id) {
+  async function prepareCommitted(id, signal) {
     try {
-      return await retry(id)
+      return await retry(id, signal)
     } catch (error) {
       // A competing rebuild may already have prepared this committed memory.
       if (error instanceof StoreError && error.code === 'MODEL') return read(id)
       throw error
     }
   }
-  async function create(input, context = {}) {
+  async function create(input, context = {}, origin, signal) {
+    signal?.throwIfAborted()
     const data = content(input, parse)
     const {source, cwd} = metadata(context, parse)
     const id = transaction(() => {
@@ -189,10 +203,21 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       const {lastInsertRowid} = stmt.run(Date.now(), JSON.stringify(source), cwd, JSON.stringify(data))
       const number = String(lastInsertRowid)
       insertEntries(number, data)
+      if (origin) run('INSERT INTO maintenance(memory_id, origin) VALUES(?, ?)', number, JSON.stringify(origin))
       revise()
       return 'mem:' + number
     })
-    return prepareCommitted(id)
+    return prepareCommitted(id, signal)
+  }
+  function appendEntries(previous, delta) {
+    const id = previous.id
+    const merged = {...previous.content}
+    for (const [key, value] of Object.entries(delta)) {
+      Object.defineProperty(merged, key, {enumerable: true, configurable: true, value: Object.hasOwn(merged, key)
+        ? [merged[key], value].flat() : value})
+    }
+    run('UPDATE memories SET content = ? WHERE id = ?', JSON.stringify(merged), id.slice(4))
+    insertEntries(id.slice(4), delta, previous.content)
   }
   async function append(id, input, token) {
     const delta = content(input, parse)
@@ -209,13 +234,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         }
         run('INSERT INTO append_requests VALUES(?, ?, ?)', id.slice(4), token, payload)
       }
-      const merged = {...previous.content}
-      for (const [key, value] of Object.entries(delta)) {
-        Object.defineProperty(merged, key, {enumerable: true, configurable: true, value: Object.hasOwn(merged, key)
-          ? [merged[key], value].flat() : value})
-      }
-      run('UPDATE memories SET content = ? WHERE id = ?', JSON.stringify(merged), id.slice(4))
-      insertEntries(id.slice(4), delta, previous.content)
+      appendEntries(previous, delta)
       revise()
     })
     return prepareCommitted(id)
@@ -252,7 +271,8 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     return all(view + " WHERE status = '已启用'" + (byPartition.length ? ' AND partition = ?' : ''), ...byPartition)
       .map(decode).filter(row => passes(row, spec.hard, parse))
   }
-  async function search(input, {trace = false, visible = []} = {}) {
+  async function search(input, {trace = false, visible = [], signal} = {}) {
+    signal?.throwIfAborted()
     const spec = query(input, parse, config)
     const diagnostic = trace === true ? {lanes: [], scores: []} : undefined
     if (!spec.fuzzy.length) return transaction(() => {
@@ -271,12 +291,13 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     // Typed values can still rank by an identical key when the query key vector is unavailable.
     let embedded
     try {
-      embedded = await vectorsFor(adapter, 'embedQueries', targets.map(t => t.raw))
+      embedded = await vectorsFor(adapter, 'embedQueries', targets.map(t => t.raw), signal)
     } catch {
       if (targets.some(t => t.field === 'vector')) throw new StoreError('EMBEDDING')
       if (diagnostic) diagnostic.keyVectorsUnavailable = true
       embedded = []
     }
+    signal?.throwIfAborted()
     targets.forEach(({target, field}, i) => { target[field] = embedded[i] })
     return transaction(() => {
       assertModel()
@@ -295,8 +316,124 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       return visible.includes(row.id) ? {id: row.id} : {...memory, score, low}
     }
   }
+  function finishMemory(id, proposals) {
+    const memory = read(id)
+    const job = get('SELECT batch, phase FROM maintenance WHERE memory_id = ?', id.slice(4))
+    if (!job?.batch || !memory.ready ||
+      (memory.status !== '待启用' && job.phase !== 'relation_pending')) return false
+    if (proposals !== null && Object.keys(proposals).length) {
+      content(proposals, parse)
+      const delta = Object.create(null)
+      for (const [key, list] of Object.entries(proposals)) {
+        check(Array.isArray(list) && list.every(target => target !== id &&
+          read(target).status === '已启用'), '关联目标必须是库内已启用记忆')
+        const previous = Object.hasOwn(memory.content, key) ? [memory.content[key]].flat() : []
+        const next = [...new Set(list)].filter(value => !previous.includes(value))
+        if (next.length) delta[key] = next
+      }
+      if (Object.keys(delta).length) appendEntries(memory, delta)
+    }
+    run("UPDATE memories SET status = '已启用' WHERE id = ?", id.slice(4))
+    run('UPDATE maintenance SET phase = ? WHERE memory_id = ?', proposals === null ? 'relation_pending' : read(id).ready ? 'enabled' : 'relation_vector_pending', id.slice(4))
+    revise()
+    return true
+  }
+  const maintenance = Object.freeze({
+    pending() {
+      return all(view + " WHERE status = '待启用' ORDER BY memories.id").map(row => {
+        const memory = decode(row)
+        const job = get('SELECT origin, batch, phase FROM maintenance WHERE memory_id = ?', row.id)
+        return {...memory, ...job, origin: job?.origin ? JSON.parse(job.origin) : null}
+      })
+    },
+    seen(session, checkpoint) {
+      return Boolean(get('SELECT 1 FROM memory_checkpoints WHERE session = ? AND checkpoint = ?', session, checkpoint))
+    },
+    enqueue(session, checkpoint, ids, visible = []) {
+      return transaction(() => {
+        if (checkpoint && !run('INSERT OR IGNORE INTO memory_checkpoints VALUES (?, ?, ?)', session, checkpoint, JSON.stringify(visible)).changes) return
+        for (const id of ids) run(`INSERT INTO maintenance(memory_id, batch, phase) VALUES (?, ?, 'queued')
+          ON CONFLICT(memory_id) DO UPDATE SET batch = excluded.batch, phase = 'queued' WHERE batch IS NULL`,
+        id.slice(4), checkpoint ?? 'catch-up')
+      })
+    },
+    visibleForBatch(batch) {
+      const record = get('SELECT visible FROM memory_checkpoints WHERE checkpoint = ?', batch)
+      return record ? JSON.parse(record.visible) : []
+    },
+    associationBacklog() {
+      return all(view + " WHERE status = '已启用' AND id IN (SELECT memory_id FROM maintenance WHERE phase IN ('relation_pending', 'relation_vector_pending'))")
+        .map(row => ({...decode(row), ...get('SELECT phase, batch FROM maintenance WHERE memory_id = ?', row.id)}))
+    },
+    workPage(lane) {
+      const condition = {
+        queued: "status = '待启用' AND phase IN ('queued', 'vector_pending')",
+        relation_pending: "status = '已启用' AND phase = 'relation_pending'",
+        relation_vector_pending: "status = '已启用' AND phase = 'relation_vector_pending'",
+      }[lane]
+      if (!condition) throw new TypeError('Invalid maintenance lane')
+      const cursor = get('SELECT CAST(memory_id AS TEXT) AS id FROM maintenance_cursors WHERE lane = ?', lane)?.id ?? '0'
+      return all(view + ` WHERE id IN (SELECT memory_id FROM maintenance WHERE batch IS NOT NULL AND ${condition})
+        ORDER BY memories.id <= CAST(? AS INTEGER), memories.id LIMIT 16`, cursor)
+        .map(row => ({...decode(row), ...get('SELECT phase, batch FROM maintenance WHERE memory_id = ?', row.id)}))
+    },
+    advance(lane, id) {
+      run(`INSERT INTO maintenance_cursors VALUES (?, ?)
+        ON CONFLICT(lane) DO UPDATE SET memory_id = excluded.memory_id`, lane, id.slice(4))
+    },
+    relationVectorsReady(id) {
+      run("UPDATE maintenance SET phase = 'enabled' WHERE memory_id = ? AND phase = 'relation_vector_pending'", id.slice(4))
+    },
+    vectorPending(id) {
+      run("UPDATE maintenance SET phase = 'vector_pending' WHERE memory_id = ? AND phase IN ('queued', 'vector_pending')", id.slice(4))
+    },
+    finish(id, proposals, signal) {
+      signal?.throwIfAborted()
+      return transaction(() => {
+        assertModel()
+        return finishMemory(id, proposals)
+      })
+    },
+    finishAssociations(ids, calls, incomplete, signal) {
+      signal.throwIfAborted()
+      return transaction(() => {
+        assertModel()
+        // Enable the whole batch before writing links between its members.
+        const enabled = ids.map(id => finishMemory(id, incomplete ? null : {}))
+        if (!enabled.includes(true)) return
+        for (const {id, key, targets} of calls) {
+          const memory = read(id)
+          const previous = Object.hasOwn(memory.content, key) ? [memory.content[key]].flat() : []
+          const next = targets.filter(target => !previous.includes(target))
+          if (memory.status !== '已启用' || !next.length ||
+              !next.every(target => target !== id && read(target).status === '已启用')) continue
+          appendEntries(memory, {[key]: next})
+          if (!read(id).ready) {
+            run(`INSERT INTO maintenance(memory_id, batch, phase) VALUES (?, 'catch-up', 'relation_vector_pending')
+              ON CONFLICT(memory_id) DO UPDATE SET batch = COALESCE(batch, excluded.batch), phase = 'relation_vector_pending'
+              WHERE phase <> 'relation_pending'`, id.slice(4))
+          }
+          revise()
+        }
+      })
+    },
+    jobs() {
+      return all('SELECT CAST(memory_id AS TEXT) AS memory_id, origin, batch, phase FROM maintenance ORDER BY memory_id')
+    },
+    residentIds() {
+      return all("SELECT CAST(id AS TEXT) AS id FROM memories WHERE status = '已启用' AND presentation = '常驻' ORDER BY memories.id")
+        .map(row => 'mem:' + row.id)
+    },
+    setResidents(ids) {
+      transaction(() => {
+        for (const id of ids) check(read(id).status === '已启用', '常驻记忆须先启用')
+        run("UPDATE memories SET presentation = '普通' WHERE presentation = '常驻'")
+        for (const id of ids) run("UPDATE memories SET presentation = '常驻' WHERE id = ?", id.slice(4))
+      })
+    },
+  })
   return Object.freeze({
-    create, append, read, search, retry, rebuildVectors, close: () => db.close(),
+    create, append, read, search, retry, rebuildVectors, maintenance, close: () => db.close(),
     [internal]: {
       activate(id, partition = '活跃') {
         check(['活跃', '历史'].includes(partition), '分区')

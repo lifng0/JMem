@@ -17,14 +17,21 @@ const rows = [
   ['2026-11-01T00:00:00+08:00', '历史', 'F:/Github/JMem', {'场景': '项目讨论'}],
   ['2026-11-01T00:00:00+08:00', null, 'F:/Github/JMem', {'场景': '项目讨论'}],
   ['2026-12-01T00:00:00+08:00', '活跃', 'F:/Github/JMem', {'场景': '项目讨论'}],
+  ['2026-12-02T00:00:00+08:00', '活跃', 'F:/Foo', {'标签': '目录自身'}],
+  ['2026-12-03T00:00:00+08:00', '活跃', 'F:/Foo/child/deep', {'标签': '后代'}],
+  ['2026-12-04T00:00:00+08:00', '活跃', 'F:/Foobar', {'标签': '相似目录名'}],
+  ['2026-12-05T00:00:00+08:00', '活跃', 'G:/Foo', {'标签': '不同盘符'}],
 ]
+const sessions = ['synthetic-a', 'synthetic-b', 'synthetic-c', null, 'synthetic-a',
+  'synthetic-b', 'synthetic-c', 'synthetic-a', 'synthetic-b', 'synthetic-c', null]
 export async function searchFixture(t) {
   const data = fixture(null, {embedding: fakeEmbedding({dimensions: 3, vectors})})
   try {
     const db = data.open()
     const seed = []
     for (const [createdAt, partition, cwd, content] of rows) {
-      const source = {sessionId: 'synthetic-session', seq: seed.length}
+      const sessionId = sessions[seed.length]
+      const source = sessionId === null ? null : {sessionId, seq: seed.length}
       const {id} = await db.create(content, {cwd, source})
       if (partition) db[internal].activate(id, partition)
       seed.push({id, createdAt, cwd, source, partition: partition ?? '活跃',

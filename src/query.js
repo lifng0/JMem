@@ -2,13 +2,12 @@ import {check, object, values, contentKey, fields} from './validation.js'
 
 export const systemTypes = Object.freeze({
   '记忆编号': 'mem', '创建时间': 'time', '创建时工作目录': 'path',
-  '来源会话': 'text', '启用状态': 'text', '分区': 'text', '呈现方式': 'text',
+  '来源会话': 'text',
 })
 export const partitions = Object.freeze(['活跃', '历史', '所有区'])
-export const systemAliases = Object.freeze(Object.fromEntries(Object.entries(fields).map(([key, alias]) => [alias, key])))
-export const obsoleteSystemKeys = Object.freeze(
-  [...Object.keys(fields), ...Object.keys(systemAliases)].map(key => '系统.' + key))
-const obsoleteSystemKeySet = new Set(obsoleteSystemKeys)
+const internalNames = new Set(Object.values(fields))
+const obsoleteSystemKeys = new Set(
+  [...Object.keys(fields), ...internalNames].map(key => '系统.' + key))
 export function query(input, parse, config) {
   object(input, '搜索参数')
   check(!Object.hasOwn(input, '模糊条件'), '模糊条件已停用，请改用匹配词条并直接填写键名')
@@ -18,63 +17,70 @@ export function query(input, parse, config) {
   check(partitions.includes(partition), '分区')
   check(Number.isSafeInteger(limit) && limit > 0 && limit <= config.maxLimit, '返回条数')
 
-  function interval(raw, at) {
-    check(Array.isArray(raw) && raw.length === 2, at)
-    const [lo, hi] = values(raw, parse, at)
-    check(lo.type === 'time' && hi.type === 'time' && lo.start < hi.start, at)
-    return [lo, hi]
+  function intervals(raw, at) {
+    check(Array.isArray(raw) && raw.length > 0, at)
+    return Array.from(raw, (pair, i) => {
+      const location = at + '[' + i + ']'
+      check(Array.isArray(pair) && pair.length === 2, location)
+      const [lo, hi] = values(pair, parse, location)
+      check(lo.type === 'time' && hi.type === 'time' && lo.start < hi.start, location)
+      return [lo, hi]
+    })
+  }
+  function operands(raw, type, at) {
+    const parsed = values(raw, type === 'text' ? (value, location) => {
+      check(typeof value === 'string' && value.trim(), location)
+      return {type: 'text', raw: value}
+    } : parse, at)
+    if (type) check(parsed.every(value => value.type === type), at)
+    return parsed
   }
   function conditions(name, fuzzy) {
     const map = object(Object.hasOwn(input, name) ? input[name] : {}, name)
-    const seen = new Set()
-    return Object.entries(map).map(([rawKey, condition], i) => {
+    return Object.entries(map).map(([key, condition], i) => {
       const at = name + '[' + i + ']'
-      check(!obsoleteSystemKeySet.has(rawKey), name + '：请去掉系统.前缀，直接填写键名')
-      if (rawKey === '系统' || rawKey === '内容') {
-        const required = fuzzy ? '值' : 'op'
+      check(!obsoleteSystemKeys.has(key), at + '：直接填写受支持的中文系统字段名')
+      check(!internalNames.has(key), at + '：系统字段请使用受支持的中文名')
+      if (key === '系统' || key === '内容') {
+        const direct = fuzzy ? '值' : '时间段'
         const grouped = condition && typeof condition === 'object' && !Array.isArray(condition) &&
-          (!Object.hasOwn(condition, required) || typeof condition[required] === 'object' && !Array.isArray(condition[required]))
-        check(!grouped, name + '：请去掉系统/内容分组，将词条直接填写在条件表中')
+          (!Object.hasOwn(condition, direct) || condition[direct] !== null &&
+            typeof condition[direct] === 'object' && !Array.isArray(condition[direct]))
+        check(!grouped, at + '：直接填写词条，去掉系统或内容分组')
       }
-      const canonical = Object.hasOwn(fields, rawKey) ? rawKey
-        : Object.hasOwn(systemAliases, rawKey) ? systemAliases[rawKey] : undefined
-      const system = canonical !== undefined
-      const key = canonical ?? rawKey
+      const system = Object.hasOwn(fields, key)
       const type = system ? systemTypes[key] : undefined
       if (system) {
-        check(!seen.has(key), at + '：同一系统字段只能使用一个名称')
-        seen.add(key)
         check(type, at + '：此保留字段不支持搜索')
         check(!fuzzy || type !== 'text', at + '：此系统字段仅支持搜索范围')
       } else contentKey(key, at + '.键')
 
-      if (!fuzzy && key === '创建时间') {
-        const guidance = at + '：创建时间仅支持 in 区间列表'
-        object(condition, guidance, ['in'])
-        check(Array.isArray(condition.in) && condition.in.length > 0, guidance)
-        return {key, system, op: 'intervals',
-          intervals: Array.from(condition.in, (bounds, j) => interval(bounds, at + '.in[' + j + ']'))}
+      if (fuzzy) {
+        object(condition, at, ['值', '权重'])
+        const {'值': raw, '权重': weight = 1} = condition
+        check(Number.isFinite(weight) && weight > 0, at + '.权重')
+        const parsed = operands(raw, type, at + '.值')
+        return {key, system, weight, operands: [...new Map(parsed.map(value => [value.raw, value])).values()]}
       }
-      object(condition, at, fuzzy ? ['值', '权重'] : ['op', '值'])
-      const {op, '权重': weight = 1, '值': raw} = condition
-      if (fuzzy) check(Number.isFinite(weight) && weight > 0, at + '.权重')
-      else {
-        check((system ? ['eq', 'in'] : ['eq', 'in', 'range']).includes(op), at + '.op')
-        check(Array.isArray(raw) === (op !== 'eq'), at + '.值')
-        if (op === 'range') return {key, system, op, operands: interval(raw, at + '.值')}
+      if (key === '创建时间') {
+        return {key, system, intervals: intervals(condition, at + '：创建时间请填区间列表')}
       }
-      const operands = values(raw, type === 'text' ? (value, location) => {
-        check(typeof value === 'string' && value.trim(), location)
-        if (key === '分区') {
-          check(value !== '当前', at + '：旧分区当前已停用，请改用活跃')
-          check(partitions.slice(0, 2).includes(value), location)
-        }
-        if (key === '启用状态') check(['待启用', '已启用'].includes(value), location)
-        return {type: 'text', raw: value}
-      } : parse, at + '.值')
-      if (system) check(operands.every(v => v.type === type), at + '.值')
-      return {key, system, op, weight, operands: fuzzy
-        ? [...new Map(operands.map(value => [value.raw, value])).values()] : operands}
+      if (key === '创建时工作目录') {
+        const location = at + '：目录请选择精确或包含子目录，并填写路径列表'
+        object(condition, location, ['精确', '包含子目录'])
+        const operations = Object.keys(condition)
+        check(operations.length === 1, location)
+        const [op] = operations
+        check(Array.isArray(condition[op]), location)
+        return {key, system, op, operands: operands(condition[op], type, location)}
+      }
+      if (!system && !Array.isArray(condition)) {
+        const location = at + '：请填写精确值列表或时间段'
+        object(condition, location, ['时间段'])
+        return {key, system, intervals: intervals(condition['时间段'], at + '.时间段')}
+      }
+      check(Array.isArray(condition), at + '：请填写非空列表')
+      return {key, system, operands: operands(condition, type, at)}
     })
   }
   const hard = conditions('搜索范围', false)
@@ -98,13 +104,20 @@ export function scopeValues(row, key, parse) {
 }
 export function passes(row, conditions, parse) {
   return conditions.every(({key, system, op, operands, intervals}) => {
-    if (op === 'intervals') return intervals.some(([lo, hi]) => row.created_at >= lo.start && row.created_at < hi.start)
+    if (system && intervals) {
+      return intervals.some(([lo, hi]) => row.created_at >= lo.start && row.created_at < hi.start)
+    }
     const members = system ? scopeValues(row, key, parse)
       : Object.hasOwn(row.content, key) ? values(row.content[key], parse, key) : []
-    if (op !== 'range') return members.some(a => operands.some(b => equal(a, b)))
-    const [lo, hi] = operands
-    return members.some(a => a.type === 'time' && a.start < hi.start &&
-      (a.day ? a.end > lo.start : a.start >= lo.start))
+    if (intervals) {
+      return members.some(member => member.type === 'time' && intervals.some(([lo, hi]) =>
+        member.start < hi.start && (member.day ? member.end > lo.start : member.start >= lo.start)))
+    }
+    if (op === '包含子目录') {
+      return members.some(member => operands.some(parent =>
+        member.root === parent.root && parent.parts.every((part, i) => member.parts[i] === part)))
+    }
+    return members.some(member => operands.some(value => equal(member, value)))
   })
 }
 function cosine(a, b) {

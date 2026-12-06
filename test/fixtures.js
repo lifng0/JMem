@@ -43,7 +43,7 @@ export async function scenario(t) {
     const row = await db.create({'异名': word, '场景': scene})
     if (partition) db[internal].activate(row.id, partition)
   }
-  const input = {'分区': '活跃', '搜索范围': {'场景': {op: 'eq', '值': '沙盘'}},
+  const input = {'分区': '活跃', '搜索范围': {'场景': ['沙盘']},
     '匹配词条': {'约定': {'值': ['暗号甲', '暗号乙', '暗号甲']},
       '缺失编号': {'值': 'mem:88', '权重': 3}}}
   return {...f, db, target, baseline, input}
