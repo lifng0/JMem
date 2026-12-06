@@ -21,6 +21,19 @@ export const notices = Object.freeze({
 const digest = text => createHash('sha256').update(text).digest('hex')
 const blocks = message => message?.content ?? []
 const eventsOf = session => session.snapshotEvents()
+
+export function formatStatusTime(now = Date.now(), zone = 'Asia/Shanghai') {
+  const formatter = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  })
+  const parts = formatter.formatToParts(now)
+  const {year, month, day, weekday, hour, minute} = Object.fromEntries(
+    parts.map(({type, value}) => [type, value]),
+  )
+  return `当前时间：${year.padStart(4, '0')}-${month}-${day}（${weekday}）${hour}:${minute} 北京时间`
+}
+
 function checkpoints(session) {
   const done = new Set()
   const summaries = new Map()
@@ -301,6 +314,13 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
       setResidents(db.maintenance.residentIds(), false)
       fixtureReady?.(state)
       agent.ctx.systemPrompt.section({name: 'jmem-principles', order: 400, text: systemPrinciples, interpolate: false})
+      agent.ctx.systemPrompt.context({
+        name: 'jmem-status',
+        order: 300,
+        text: () => formatStatusTime(Date.now(), config.zone ?? 'Asia/Shanghai'),
+        interpolate: false,
+        required: true,
+      })
       agent.ctx.systemPrompt.context({name: 'jmem-residents', order: 400, text: () => state.text,
         interpolate: false, required: true})
       for (const [name, definition] of Object.entries(definitions)) agent.ctx.tools.register({
