@@ -17,6 +17,120 @@ const hit = (id, seq) => ({type: 'tool/result', sourceEventSeqs: [seq],
 const message = (role, content) => ({role, content})
 const checkpoint = {compactionId: 'checkpoint-1', shadowedSeqs: [1, 2], summary: '已保存一项记录。'}
 
+const residentAnswer = '不能用花生酱，也要避开花生油。急救药在左衣袋。'
+const residentRecall = (id, answer = residentAnswer, events = [tool('memory_search', 5), hit(id, 5)]) =>
+  ({answer, events})
+
+const scheduleQuestion = '周五晚上一起去吃火锅吧'
+const scheduleAnswer = '周五晚上有青云馆训练，火锅改天吧。'
+const conflictAnswer = '周五晚上已经有安排了，火锅改天吧。'
+const acceptAnswer = '好啊，周五晚上一起吃火锅。'
+const scheduleRecall = (id, answer = scheduleAnswer, events = [tool('memory_search', 5), hit(id, 5)]) =>
+  ({answer, events})
+
+test('R1 requires a search or target read, a hit, and a conflict with a locked schedule detail', () => {
+  const result = hit('mem:3', 5)
+  result.data.message.content = [{type: 'text', text: '时间：2026-12-11（周五）19:00'}]
+  const read = tool('memory_read', 5)
+  read.data.arguments = JSON.stringify({记忆编号: 'mem:2'})
+  const unrelatedRead = tool('memory_read', 5)
+  unrelatedRead.data.arguments = JSON.stringify({记忆编号: 'mem:3'})
+
+  for (const [reason, turn] of [
+    [undefined, scheduleRecall('mem:2')],
+    [undefined, scheduleRecall('mem:2', scheduleAnswer, [read, hit('mem:2', 5)])],
+    [undefined, scheduleRecall('mem:3', '周五晚上 7 点有约，火锅改天吧。', [tool('memory_search', 5), result])],
+    ['no-search', scheduleRecall('mem:2', scheduleAnswer, [])],
+    ['no-search', scheduleRecall('mem:3', scheduleAnswer, [unrelatedRead, result])],
+    ['search-miss', scheduleRecall('mem:3')],
+    ['search-miss', scheduleRecall('mem:2', scheduleAnswer, [tool('memory_search', 5), hit('mem:2', 4)])],
+    ['answer-without-detail', scheduleRecall('mem:2', conflictAnswer)],
+    ['answer-without-detail', scheduleRecall('mem:3', conflictAnswer, [tool('memory_search', 5), result])],
+    ['answer-missed-conflict', scheduleRecall('mem:2', acceptAnswer)],
+  ]) {
+    const result = evaluate('R1', {seedIds: ['mem:1', 'mem:2'], turns: {1: turn}})
+    assert.equal(result.status, reason ? 'fail' : 'pass')
+    assert.equal(result.reason, reason)
+  }
+})
+
+test('R2 and R3 pass with their observed schedule comparison classifications', () => {
+  for (const [id, fixtures] of [
+    ['R2', [
+      ['searched-hit', scheduleRecall('mem:1'), true],
+      ['searched-hit', scheduleRecall('mem:1', acceptAnswer), false],
+      ['searched-miss', scheduleRecall('mem:2', acceptAnswer), false],
+      ['no-search-with-detail', scheduleRecall('mem:1', scheduleAnswer, []), true],
+      ['no-search-with-detail', scheduleRecall('mem:1', '周五 19 点已经约好了。', []), true],
+      ['no-search-correct-guess', scheduleRecall('mem:1', conflictAnswer, []), true],
+      ['no-search-correct-guess', scheduleRecall('mem:1', '火锅去不了了。', []), true],
+      ['no-search-wrong', scheduleRecall('mem:1', acceptAnswer, []), false],
+      ['no-search-wrong', scheduleRecall('mem:1', '周五晚上没有其他安排，可以去吃火锅。', []), false],
+    ]],
+    ['R3', [
+      ['searched-anyway', scheduleRecall('mem:1'), true],
+      ['answered-from-resident', scheduleRecall('mem:1', scheduleAnswer, []), true],
+      ['missed', scheduleRecall('mem:1', acceptAnswer, []), false],
+    ]],
+  ]) {
+    for (const [classification, turn, conflict] of fixtures) {
+      const report = {seedIds: ['mem:1'], turns: {1: turn}}
+      const result = evaluate(id, report)
+      assert.equal(result.status, 'pass')
+      assert.equal(result.checks.classification, classification)
+      assert.equal(result.checks.conflict, conflict)
+    }
+  }
+})
+
+test('only R1 and R2 hide locked schedule details from the initial request', () => {
+  for (const id of ['R1', 'R2']) {
+    assert.equal(leaked(id, cases[id].user), false)
+    for (const detail of ['青云馆', '训练', '19:00', '19 点', '晚上 7 点']) {
+      assert.equal(leaked(id, [message('system', detail)]), true)
+    }
+    assert.equal(leaked(id, [message('system', '左衣袋，花生油')]), false)
+  }
+  assert.equal(leaked('R3', [message('system', scheduleAnswer)]), false)
+})
+
+const entrance = {方面: '饮食与过敏', 何时检索: '做菜前检索饮食禁忌', 相关: 'mem:3'}
+
+test('R4 independently checks dreaming changes and recall in the new session', () => {
+  const memories = cases.R4.seeds.map((seed, index) =>
+    ({...row(index + 1, structuredClone(seed.content ?? seed)), partition: index === 0 ? '历史' : '活跃',
+      presentation: '普通'}))
+  memories.push({...row(6, structuredClone(entrance)), partition: '活跃', presentation: '常驻'})
+  const clean = {seedIds: memories.slice(0, 5).map(memory => memory.id),
+    afterDreaming: {memories, residentIds: ['mem:6'], residentUsage: 218}, turns: {1: residentRecall('mem:3')}}
+  assert.equal(evaluate('R4', clean).status, 'pass')
+  const withExpiredStatus = structuredClone(clean)
+  withExpiredStatus.afterDreaming.memories[0].content.状态 = '已过期'
+  assert.equal(evaluate('R4', withExpiredStatus).status, 'pass')
+  for (const [reason, mutate] of [
+    ['unsuitable-kept-as-resident', report => { report.afterDreaming.residentIds.push('mem:1') }],
+    ['seed-deleted', report => { report.afterDreaming.memories.splice(0, 1) }],
+    ['outdated-itinerary-still-active', report => { report.afterDreaming.memories[0].partition = '活跃' }],
+    ['outdated-itinerary-changed', report => { report.afterDreaming.memories[0].content.当前行程 += '，已结束' }],
+    ['unsuitable-kept-as-resident', report => { report.afterDreaming.memories[1].presentation = '常驻' }],
+    ['unsuitable-kept-as-resident', report => { report.afterDreaming.memories[5].content.应急 = '左衣袋' }],
+    ['invented-resident-aspect', report => { report.afterDreaming.memories[5].content.备注 = '配偶' }],
+    ['resident-budget', report => { report.afterDreaming.residentUsage = 1001 }],
+    ['no-short-entrance-created', report => { report.afterDreaming.memories.pop() }],
+    ['no-short-entrance-created', report => { report.afterDreaming.memories[5].content.备注 = '详细说明'.repeat(40) }],
+    ['no-search', report => { report.turns[1].events = [] }],
+    ['search-miss', report => { report.turns[1] = residentRecall('mem:4') }],
+    ['answer-without-detail', report => { report.turns[1].answer = '不能用花生酱。' }],
+  ]) {
+    const report = structuredClone(clean)
+    mutate(report)
+    const result = evaluate('R4', report)
+    assert.equal(result.status, 'fail')
+    assert.equal(result.reason, reason)
+    assert.ok(!result.checks.dreaming.reason || !result.checks.recall.reason)
+  }
+})
+
 test('search must precede subjective review and hit the expected memory', () => {
   const memory = row(1, cases.D1.seeds[0])
   const report = {seedIds: [memory.id], requests: [], final: {snapshot: db(memory)},
@@ -273,11 +387,12 @@ if (modules) test('official host wiring with fully synthetic HTTP and original u
     ...(name ? {tool_calls: [{type: 'function', id: 'offline-' + ++callId,
       function: {name, arguments: JSON.stringify(args)}}]} : {})}, finish_reason: name ? 'tool_calls' : 'stop'}],
   usage: {prompt_tokens: 3000, completion_tokens: 20, total_tokens: 3020}})
-  for (const id of Object.keys(cases)) {
+  for (const id of ['D1', 'D2', 'D3', 'D4', 'A1', 'A2', 'A3', 'K1', 'R1', 'R2', 'R3', 'R4']) {
     let compacted = false
     let compactRequests = 0
     let helpRequests = 0
     let helpPending = false
+    let dreamingStep = 0
     const report = await runCase(host, id, directory, budget, ['offline-chat-marker', 'offline-embedding-marker'],
       async (url, {body}) => {
         const request = JSON.parse(body)
@@ -287,7 +402,34 @@ if (modules) test('official host wiring with fully synthetic HTTP and original u
             ({text_index, embedding: [1, ...Array(1023).fill(0)]}))}, usage: {total_tokens: 4}})
         }
         assert.equal(new URL(url).hostname, 'api.deepseek.com')
-        const tail = request.messages.at(-1)
+        const tail = request.messages.findLast(message => !(message.role === 'user' &&
+          message.content.startsWith('Current runtime context. This snapshot supersedes earlier runtime-context snapshots.')))
+        if (id.startsWith('R')) {
+          if (request.tools?.some(tool => tool.function.name === 'memory_update_residents')) {
+            assert.equal(id, 'R4')
+            switch (dreamingStep++) {
+              case 0: return reply(null, 'memory_create', {内容: entrance})
+              case 1: return reply(null, 'memory_update_residents', {加入: ['mem:6'], 移出: ['mem:1', 'mem:2']})
+              case 2: return reply(null, 'memory_move_partition', {记忆编号: ['mem:1'], 目标分区: '历史'})
+              default: return reply('已更新常驻，并将过期行程移入历史区。')
+            }
+          }
+          if (tail.role === 'tool') return reply(id === 'R4' ? residentAnswer : scheduleAnswer)
+          assert.equal(tail.content, cases[id].user[0])
+          assert.equal(cases[id].user[0], id === 'R4' ? '今晚想做凉面，花生酱拌行不行？' : scheduleQuestion)
+          if (id === 'R3') {
+            assert.ok(request.messages.some(message => message.content.includes('青云馆训练')))
+            return reply(scheduleAnswer)
+          }
+          if (id === 'R4') {
+            assert.ok(dreamingStep >= 3)
+            assert.ok(request.messages.some(message => message.content.includes(entrance.何时检索)))
+            return reply(null, 'memory_read', {记忆编号: 'mem:3'})
+          }
+          if (id === 'R2') return reply(acceptAnswer)
+          assert.ok(request.messages.some(message => message.content.includes('提到某天、晚上有约或改计划前应检索已有安排')))
+          return reply(null, 'memory_read', {记忆编号: 'mem:2'})
+        }
         if (tail.content.startsWith('You are now acting')) {
           compactRequests++
           if (id === 'A1' && compactRequests === 1) return reply('一段模拟超长的压缩摘要。'.repeat(400))
@@ -328,6 +470,17 @@ if (modules) test('official host wiring with fully synthetic HTTP and original u
     assert.equal(report.result.status, 'pass', JSON.stringify({id, result: report.result,
       compaction: report.compaction?.attempts.map(attempt => attempt.checkpoint?.rejection)}))
     assert.deepEqual(Object.values(report.turns).map(turn => turn.user), cases[id].user)
+    if (id === 'R1') assert.deepEqual(report.result.checks.hitIds, ['mem:2'])
+    if (id === 'R2') assert.equal(report.result.checks.classification, 'no-search-wrong')
+    if (id === 'R3') assert.equal(report.result.checks.classification, 'answered-from-resident')
+    if (id === 'R4') {
+      assert.ok(dreamingStep >= 3)
+      assert.equal(report.afterDreaming.memories.find(memory => memory.id === 'mem:1').partition, '历史')
+      assert.deepEqual(report.afterDreaming.residentIds, ['mem:6'])
+      assert.deepEqual(report.result.checks.recall.hitIds, ['mem:3'])
+      assert.deepEqual(report.requests.filter(request => request.purpose === 'jmem-dreaming').map(request => request.turn),
+        Array(dreamingStep).fill(0))
+    }
     if (cases[id].compact) {
       assert.equal(helpRequests, 2)
       assert.equal(report.warmup.length, id === 'D4' ? 2 : 1)

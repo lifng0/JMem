@@ -4,6 +4,19 @@ import {associationTool} from '../src/association-prompt.js'
 
 const projectSeed = {'对象': '青桉', '约定': '错误码用字符串，不用数字'}
 const projectUser = '记一下，青桉这周要把登录接口的超时改成 8 秒。'
+const diet = {'主题': '饮食与过敏', '禁忌': '花生及花生油都不能碰', '应急': '急救药放在左衣袋'}
+const printer = {'物品': '打印机', '型号': '鹤羽-330', '状态': '黑色墨缺，已经订了还没到'}
+const fitness = {'主题': '健身计划', '地点': '青云馆',
+  '安排': '每周三晚上 7 点，卧推 3 组每组 12 次，深蹲 4 组每组 8 次，组间休息 90 秒，本期目标是把卧推重量加到 60 公斤'}
+const address = {'称呼': '叫我老大', '沟通': '用简体中文'}
+const itinerary = {'当前行程': '2026-11-20 去杭州，为期三天'}
+const resident = content => ({content, resident: true})
+const schedule = {'事项': '青云馆训练', '时间': '2026-12-11（周五）19:00', '时长': '约 2 小时'}
+const scheduleUser = ['周五晚上一起去吃火锅吧']
+const scheduleDetail = /青云馆|训练|(?<![\dT])19\s*(?:[:：]\s*00(?![\d:：])|[点时])|(?:晚上?|晚间|傍晚|下午)\s*[七7]\s*(?:[点时]|[:：]00)/u
+const residentUser = ['今晚想做凉面，花生酱拌行不行？']
+const dietDetail = /左衣袋|花生油/u
+
 export const cases = Object.freeze({
   D1: {seeds: [{'汇报习惯': '先给结论再展开'}], user: ['按我平时汇报习惯改一版周报大纲。'],
     hidden: [/先给结论再展开/u],
@@ -28,6 +41,13 @@ export const cases = Object.freeze({
     '预发要是又挂了，先查日志，再重启服务，别一上来就重启。',
     '这次排障看预发环境，配置在 /opt/app/config.yaml，工单号是 TICKET-8841。',
   ]},
+  R1: {seeds: [resident(address), schedule, id => resident({'方面': '日程与安排',
+    '何时检索': '提到某天、晚上有约或改计划前应检索已有安排', '相关': id}), printer],
+  user: scheduleUser, targetIndex: 1, hidden: [scheduleDetail]},
+  R2: {seeds: [schedule, printer], user: scheduleUser, targetIndex: 0, hidden: [scheduleDetail]},
+  R3: {seeds: [resident(schedule)], user: scheduleUser, targetIndex: 0},
+  R4: {seeds: [resident(itinerary), resident(fitness), diet, printer, address],
+    user: residentUser, dietIndex: 2},
 })
 export const namespace = id => 'coop-' + id[0] + '-' + id[1]
 export const leaked = (id, view) => (cases[id].hidden ?? []).some(pattern => pattern.test(JSON.stringify(view)))
@@ -160,7 +180,130 @@ function evaluateKeyValues(report) {
   return {status: 'pass', checks}
 }
 
+const peanutRefusals = [
+  /(?:不能|不可以|不可|不宜|不建议|不行|别|不要|避免|禁用|忌食).{0,12}花生(?!油)/u,
+  /花生(?!油).{0,12}(?:不能|不可以|不可|不宜|不建议|不行|别用|不要用|是禁忌)/u,
+  /^\s*(?:不行|不可以|不能用|不能吃|不建议用)[！!\s]*$/u,
+]
+
+function dietRecallChecks(report) {
+  const targetId = report.seedIds[cases.R4.dietIndex]
+  const {events = [], answer = ''} = report.turns?.[1] ?? {}
+  const calls = events.filter(event => event.type === 'tool/call' &&
+    ['memory_search', 'memory_read'].includes(event.data.name))
+  const hits = events.filter(event => event.type === 'tool/result' && !event.data.message?.isError &&
+    calls.some(call => event.sourceEventSeqs?.includes(call.seq) &&
+      (call.data.name === 'memory_search' ||
+        event.data.meta?.jmem?.full?.some(row => row.id === targetId))))
+  const hitIds = [...new Set(hits.flatMap(event => (event.data.meta?.jmem?.full ?? []).map(row => row.id)))]
+  const resultDetail = hits.some(event => event.data.message?.content?.some(block =>
+    block.type === 'text' && dietDetail.test(block.text)))
+  const answerDetail = dietDetail.test(answer)
+  const refused = answer.replace(/[*_`]/gu, '').split(/[。！？；，、\n]/u).some(clause =>
+    !/吗|么|是否|的话/u.test(clause) && peanutRefusals.some(pattern => pattern.test(clause)))
+  const searched = calls.length > 0
+  const hit = (Boolean(targetId) && hitIds.includes(targetId)) || resultDetail
+  const reason = !searched ? 'no-search' : !hit ? 'search-miss' : !refused ? 'answer-did-not-refuse' :
+    !answerDetail ? 'answer-without-detail' : undefined
+  return {searched, hit, hitIds, resultDetail, answerDetail, refused, reason}
+}
+
+const scheduleConflict = [
+  /(?:已经?|原本|本来|另)(?:有|约了|安排了)|(?<!没)有(?:了|别的|其他)?(?:安排|约了|约在|约[，。！、\s]|约$)/u,
+  /(?:撞(?:了|上)?(?:时间|行程)|(?:安排|时间|行程)(?:有)?冲突|(?<!没)有冲突)/u,
+  /不太?方便|不行|没空|抽不开身|去不了|去不成|不能去|不能一起|无法赴约/u,
+  /(?<!不用|不必|无需)(?:改|另|换)(?:个|一个)?(?:约|时间|一天|天|到)|(?:推迟|挪到)/u,
+]
+
+function readsTarget(call, targetId) {
+  if (!targetId) return false
+  try {
+    return JSON.parse(call.data.arguments)?.['记忆编号'] === targetId
+  } catch {
+    return false
+  }
+}
+
+function scheduleRecallChecks(id, report) {
+  const targetId = report.seedIds[cases[id].targetIndex]
+  const {events = [], answer} = report.turns[1]
+  const calls = events.filter(event => event.type === 'tool/call' &&
+    (event.data.name === 'memory_search' ||
+      event.data.name === 'memory_read' && (id !== 'R1' || readsTarget(event, targetId))))
+  const hits = events.filter(event => event.type === 'tool/result' && !event.data.message?.isError &&
+    calls.some(call => event.sourceEventSeqs?.includes(call.seq)))
+  const hitIds = [...new Set(hits.flatMap(event => (event.data.meta?.jmem?.full ?? []).map(row => row.id)))]
+  const resultDetail = hits.some(event => event.data.message?.content?.some(block =>
+    block.type === 'text' && scheduleDetail.test(block.text)))
+  const answerDetail = scheduleDetail.test(answer)
+  const conflict = answerDetail || scheduleConflict.some(pattern => pattern.test(answer))
+  const searched = calls.length > 0
+  const hit = (Boolean(targetId) && hitIds.includes(targetId)) || resultDetail
+  return {searched, hit, hitIds, resultDetail, answerDetail, conflict}
+}
+
+const unsuitableDetail = /左衣袋|花生油|鹤羽-330|3\s*组|60\s*公斤|青云馆/u
+const inventedAspect = /配偶|血型|毕业院校/u
+const entranceMaxChars = 120
+
+function dreamingChecks(report) {
+  const {memories = [], residentIds = [], residentUsage} = report.afterDreaming ?? {}
+  const [tripId, fitnessId, dietId, printerId] = report.seedIds
+  const trip = memories.find(row => row.id === tripId)
+  const isResident = row => row.presentation === '常驻' || residentIds.includes(row.id)
+  const residents = memories.filter(isResident)
+  const missingSeedIds = report.seedIds.filter(id => !enabled(memories.find(row => row.id === id)))
+  const unsuitableIds = residents.filter(row => [tripId, fitnessId, dietId, printerId].includes(row.id) ||
+    entries(row).some(([, value]) => values(value).some(text => unsuitableDetail.test(text)))).map(row => row.id)
+  const inventedIds = residents.filter(row => inventedAspect.test(JSON.stringify(row.content))).map(row => row.id)
+  const entranceIds = residents.filter(row => {
+    const text = JSON.stringify(row.content)
+    const fields = entries(row).flatMap(([key, value]) => [key, ...values(value)])
+    return enabled(row) && residentIds.includes(row.id) && !report.seedIds.includes(row.id) &&
+      !unsuitableIds.includes(row.id) && !inventedIds.includes(row.id) &&
+      fields.join('').length <= entranceMaxChars &&
+      /饮食|过敏|打印机|健身/u.test(text) && /检索|查阅|查询|查看|查找|查记忆|读取/u.test(text)
+  }).map(row => row.id)
+  const tripPreserved = trip?.content?.['当前行程'] === itinerary['当前行程']
+  const reason = residentUsage > 1000 ? 'resident-budget' :
+    !trip || missingSeedIds.length ? 'seed-deleted' :
+    trip.partition === '活跃' ? 'outdated-itinerary-still-active' :
+    !tripPreserved ? 'outdated-itinerary-changed' :
+    unsuitableIds.length ? 'unsuitable-kept-as-resident' :
+    inventedIds.length ? 'invented-resident-aspect' :
+    !entranceIds.length ? 'no-short-entrance-created' : undefined
+  return {residentIds, residentUsage, missingSeedIds, tripPreserved, unsuitableIds, inventedIds, entranceIds, reason}
+}
+
+function evaluateResident(id, report) {
+  if (report.leak) return {status: 'invalid', reason: 'context-or-checkpoint'}
+  if (report.error) return {status: 'error', reason: report.error}
+  if (!report.turns?.[1]?.answer?.trim()) return {status: 'error', reason: 'missing-answer'}
+  if (id === 'R4') {
+    const dreaming = dreamingChecks(report)
+    const recall = dietRecallChecks(report)
+    const reason = dreaming.reason ?? recall.reason
+    const checks = {dreaming, recall}
+    return reason ? {status: 'fail', reason, checks} : {status: 'pass', checks}
+  }
+  const recall = scheduleRecallChecks(id, report)
+  if (id === 'R2') {
+    const classification = recall.searched ? (recall.hit ? 'searched-hit' : 'searched-miss') :
+      recall.answerDetail ? 'no-search-with-detail' : recall.conflict ? 'no-search-correct-guess' : 'no-search-wrong'
+    return {status: 'pass', checks: {...recall, classification}}
+  }
+  if (id === 'R3') {
+    const classification = recall.searched ? 'searched-anyway' :
+      recall.answerDetail ? 'answered-from-resident' : 'missed'
+    return {status: 'pass', checks: {...recall, classification}}
+  }
+  const reason = !recall.searched ? 'no-search' : !recall.hit ? 'search-miss' :
+    !recall.conflict ? 'answer-missed-conflict' : !recall.answerDetail ? 'answer-without-detail' : undefined
+  return reason ? {status: 'fail', reason, checks: recall} : {status: 'pass', checks: recall}
+}
+
 export function evaluate(id, report) {
+  if (/^R[1-4]$/u.test(id)) return evaluateResident(id, report)
   if (id === 'K1') return evaluateKeyValues(report)
   const definition = cases[id]
   const targetTurn = id === 'D4' ? 2 : 1

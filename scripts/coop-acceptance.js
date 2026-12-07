@@ -4,6 +4,8 @@ import {dirname, resolve} from 'node:path'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {applyTestFixture, inject} from '../src/dsh-plugin.js'
+import {residentSnapshot} from '../src/agent.js'
+import {dreamingDefaults} from '../src/dreaming.js'
 import {internal} from '../src/store.js'
 import {openBudget} from './coop-acceptance-budget.js'
 import {adapter, createProvider, embeddingModel, model, provider, redact} from './coop-acceptance-provider.js'
@@ -14,7 +16,8 @@ const usage = `用法
       --ledger <新账本路径> [--limit-nano <整数>] [--out <新目录>]
   node scripts/coop-acceptance.js --help
 
-默认运行 D1–D4、A1–A3、K1。--live 会调用真实服务，需配置 DEEPSEEK_API_KEY
+默认运行 D1–D4、A1–A3、K1。R1–R4 需通过 --cases 选择。
+--live 会调用真实服务，需配置 DEEPSEEK_API_KEY
 和 JMEM_DASHSCOPE_API_KEY。账本必须是新文件，硬顶默认 10 元（10000000000 纳米元）。
 `
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -41,12 +44,15 @@ export async function runCase(host, id, directory, budget, keys, send) {
   const definition = cases[id]
   const isKeyValueCase = id.startsWith('K')
   const isAssociationCase = id.startsWith('A')
+  const dreaming = id === 'R4' ? {idleMs, maxMs: 300_000, maxTokens: 200_000} :
+    id.startsWith('R') ? {idleMs: 300_000} : undefined
   const report = {id, namespace: namespace(id), host: host.version, model, embeddingModel,
     requests: [], turns: {}, seedIds: [], errors: []}
   let state
   let handle
   let turn = 0
   let stage = 'host-start'
+  let dreamingRequested = false
   const snapshot = () => ({snapshot: state.db[internal].snapshot(), jobs: state.db.maintenance.jobs()})
   const visible = () => state.agent.session.surface.nodes.map(seq => {
     const event = state.agent.session.eventAt(seq)
@@ -56,7 +62,7 @@ export async function runCase(host, id, directory, budget, keys, send) {
     requests: report.requests, send, beforeChat(record) {
       if (record.purpose || report.requests.some(previous => previous !== record &&
           !previous.purpose && previous.turn === turn)) return
-      if ((['D1', 'D2', 'D3'].includes(id) && turn === 1 || id === 'D4' && turn === 2) &&
+      if ((['D1', 'D2', 'D3', 'R1', 'R2'].includes(id) && turn === 1 || id === 'D4' && turn === 2) &&
           leaked(id, record.body.messages)) {
         report.leak = true
         throw Error('visible-answer')
@@ -68,14 +74,23 @@ export async function runCase(host, id, directory, budget, keys, send) {
     }
     for (let index = 0; index < 100 && !(ctx.agentLoop && ctx.compaction && ctx.tokenMeter); index++) await delay(10)
     if (!(ctx.agentLoop && ctx.compaction && ctx.tokenMeter)) throw Error('host-not-ready')
-    ctx.llm.registerAdapter([provider], adapter(LlmAdapter, resolveRetryPolicy, request =>
-      transport.chat(request, turn, !request.purpose && ['warmup', 'compaction-padding'].includes(stage))))
+    ctx.llm.registerAdapter([provider], adapter(LlmAdapter, resolveRetryPolicy, request => {
+      if (request.purpose === 'jmem-dreaming') {
+        dreamingRequested = true
+        // Reuse the metered main transport and keep the dreaming purpose in the report.
+        const offset = report.requests.length
+        const response = transport.chat({...request, purpose: undefined}, turn)
+        if (report.requests[offset]) report.requests[offset].purpose = request.purpose
+        return response
+      }
+      return transport.chat(request, turn, !request.purpose && ['warmup', 'compaction-padding'].includes(stage))
+    }))
     ctx.on('agent/error', () => { report.errors.push({turn, stage}) })
     // The fixture delegates to the production binder and uses this real, metered embedding.
     ctx.plugin({name: 'coop-jmem', inject, apply(plugin) {
       applyTestFixture(plugin, {directory, namespace: () => report.namespace,
         onReady: value => { state = value }, waitMs,
-        idleMs: isAssociationCase || isKeyValueCase ? idleMs : 300_000}, transport.embedding)
+        idleMs: isAssociationCase || isKeyValueCase ? idleMs : 300_000, dreaming}, transport.embedding)
     }})
     await delay(30)
     const start = suffix => ctx.agents.create({sessionId: report.namespace + suffix,
@@ -83,20 +98,47 @@ export async function runCase(host, id, directory, budget, keys, send) {
     handle = await start(definition.seeds.length ? '-seed' : '-dialogue')
     if (!state) throw Error('jmem-not-ready')
     stage = 'trusted-seed'
+    // Seeding can take longer than the short dialogue idle interval.
+    if (id === 'R4') clearTimeout(state.dreamingTimer)
+    const residentIds = []
     for (const spec of definition.seeds) {
-      const content = typeof spec === 'function' ? spec(report.seedIds.at(-1)) : spec
+      const value = typeof spec === 'function' ? spec(report.seedIds.at(-1)) : spec
+      const wrapped = Object.hasOwn(value, 'content') && typeof value.content === 'object'
+      const content = wrapped ? value.content : value
       const seed = await state.db.create(content, {}, undefined, budget.signal)
       budget.check()
       if (!seed.ready) throw Error('seed-vector')
       state.db.maintenance.enqueue(state.agent.session.id, null, [seed.id])
       if (!state.db.maintenance.finish(seed.id, {}, budget.signal)) throw Error('seed-enable')
       report.seedIds.push(seed.id)
+      if (wrapped && value.resident === true) residentIds.push(seed.id)
     }
+    if (residentIds.length) state.setResidents(residentIds)
     report.seeded = snapshot().snapshot
     if (definition.seeds.length) {
       await handle.dispose()
       state = undefined
       handle = await start('-dialogue')
+      if (!state) throw Error('jmem-reopen')
+    }
+    if (id === 'R4') {
+      stage = 'dreaming-timeout'
+      dreamingRequested = false
+      const signal = AbortSignal.any([budget.signal, AbortSignal.timeout(dreaming.idleMs + dreaming.maxMs + 2000)])
+      while (!state.dreamingRun && !dreamingRequested) {
+        await delay(25, undefined, {signal})
+      }
+      while (state.dreamingRun) {
+        await delay(25, undefined, {signal})
+      }
+      budget.check()
+      stage = 'after-dreaming'
+      const ids = state.db.maintenance.residentIds()
+      report.afterDreaming = {...snapshot().snapshot, residentIds: ids,
+        residentUsage: residentSnapshot(state.db, ids, ctx.tokenMeter).usage}
+      await handle.dispose()
+      state = undefined
+      handle = await start('-recall')
       if (!state) throw Error('jmem-reopen')
     }
     const {agent} = handle
@@ -212,7 +254,7 @@ export async function runCase(host, id, directory, budget, keys, send) {
 }
 
 function options(args) {
-  const parsed = {cases: Object.keys(cases)}
+  const parsed = {cases: ['D1', 'D2', 'D3', 'D4', 'A1', 'A2', 'A3', 'K1']}
   for (let index = 0; index < args.length; index++) {
     const name = args[index]
     if (name === '--live') parsed.live = true
