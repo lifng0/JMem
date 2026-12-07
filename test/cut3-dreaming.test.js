@@ -183,7 +183,7 @@ test('R3-4 R3-5 R3-6 · 确认稿原样、批次有序、重复常驻保留、�
   assert.equal(await run(db, () => assert.fail('关联待补或追加不应单独触发')), false)
   // SHA-256 of the t269 standing maintenance addendum confirmed on 2026-12-06.
   assert.equal(createHash('sha256').update(dreamingSystem).digest('hex'),
-    '4b8da122a576fd837b44ba8a4278a40cb411143b886f68c552bee338a38a1c58')
+    'ec9090147e1c403ded1fb44ce969aff8db680468b8dd8bfb26578e1abc48cf20')
 })
 
 test('R3-2 R3-3 R3-12 · 批次快照保留晚到差评与新增，超时留待继续，输入和输出纳入 token 上限', async t => {
