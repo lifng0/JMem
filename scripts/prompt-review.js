@@ -13,6 +13,7 @@ const code = (value, type = 'text') => '\n```' + type + '\n' + value + '\n```\n'
 export async function promptReview() {
   const example = {
     id: 'mem:1', created_at: Date.UTC(2026, 10, 21, 7, 5),
+    last_maintained_at: Date.UTC(2026, 10, 21, 7, 5),
     status: '待启用', partition: '活跃', presentation: '普通', ready: true,
     source: {sessionId: 'synthetic-session', seq: 7}, cwd: 'F:/Synthetic',
     content: {'场景': '合成演练', '适用条件': '仅在沙盘内', '约定': ['使用蓝色卡片', '记录合成观察'], '引用': 'mem:8'},

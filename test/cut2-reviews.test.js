@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {fixture} from './fixtures.js'
-import {agentTools, templates} from '../src/agent.js'
+import {agentTools, residentSnapshot, templates} from '../src/agent.js'
 import {applyTestFixture} from '../src/dsh-plugin.js'
 import {fakeEmbedding} from '../src/embedding.js'
 import {internal} from '../src/store.js'
@@ -60,7 +60,10 @@ test('R2-2 至 R2-5：校验、批量好评、原事件改评、持久化及跨�
 
 test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详情最近五条', async t => {
   const db = fixture(t).open()
+  let now = Date.parse('2026-12-06T06:00:00Z')
+  t.mock.method(Date, 'now', () => now)
   const [a, b] = await seed(db)
+  const maintainedAt = now
   let visible = []
   const tools = Object.fromEntries(agentTools(db, {sessionId: 'synthetic-reviewer',
     visibleIds: () => visible}).map(tool => [tool.name, tool.run]))
@@ -71,9 +74,6 @@ test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详�
   assert.match(initial, /记忆状态 · 未评价：mem:[12]、mem:[12] · 限最近一次检索 · 允许暂不评价$/u)
   assert.doesNotMatch(await tools.memory_search(search('mem:999')), /未评价/u)
   assert.match(await tools.memory_mark_remaining_good(), /没有新标记/u)
-  const start = Date.parse('2026-12-06T06:00:00Z')
-  let now = start
-  t.mock.method(Date, 'now', () => now)
   for (let n = 1; n <= 6; n++) {
     now += 1000
     await tools.memory_search(search(a))
@@ -81,18 +81,37 @@ test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详�
     else await tools.memory_bad_review(bad(a, '合成原因 ' + n))
   }
   const result = await tools.memory_search(search(a))
-  assert.match(result, /反馈 · 好评 1 · 差评 5 · 好评率 17% · 不代表正确率\n溯源 ·/u)
-  assert.doesNotMatch(result, /合成原因|synthetic-reviewer|管理 ·/u)
+  const expected = [6, 5, 4].map(n =>
+    `评价 · 差评 · ${new Date(maintainedAt + n * 1000).toISOString()} · 合成原因 ${n}`)
+  assert.ok(result.includes(['反馈 · 好评 1 · 差评 5 · 好评率 17% · 不代表正确率',
+    ...expected, '溯源 ·'].join('\n')))
+  assert.deepEqual(result.split('\n').filter(line => line.startsWith('评价 ·')), expected)
+  assert.doesNotMatch(result, /synthetic-reviewer|管理 ·/u)
+  assert.equal(db.read(a).last_maintained_at, maintainedAt)
+  const {text: resident} = residentSnapshot(db, [a], {estimateMessage: () => 0})
+  assert.match(resident, /最近维护 .*\n反馈 · 好评 1 · 差评 5/u)
+  assert.doesNotMatch(resident, /评价 ·|合成原因/u)
+
+  await db.append(a, {注记: '完成维护'})
+  const maintained = await tools.memory_search(search(a))
+  assert.match(maintained, /反馈 · 好评 1 · 差评 5[^\n]+\n溯源/u)
+  assert.doesNotMatch(maintained, /评价 ·|合成原因/u)
+  assert.match(await tools.memory_read({记忆编号: a}), /评价 · 好评 ·/u)
+  now += 1000
+  await tools.memory_bad_review(bad(a, '新差评'))
+  const after = await tools.memory_search(search(a))
+  assert.match(after, /评价 · 差评 · [^\n]+ · 新差评\n溯源/u)
+  assert.doesNotMatch(after, /合成原因/u)
   visible = [a]
   const ref = await tools.memory_search(search(a))
   assert.match(ref, /^mem:1\n\n记忆状态/u)
-  assert.doesNotMatch(ref, /反馈 ·|记忆数据/u)
+  assert.doesNotMatch(ref, /系统 ·|反馈 ·|评价 ·|记忆数据/u)
   const detail = await tools.memory_read({记忆编号: a})
   const lines = detail.split('\n').filter(line => line.startsWith('评价 ·'))
   assert.equal(lines.length, 5)
-  assert.deepEqual(lines.map(line => line.match(/(?:合成原因 (\d)|好评)/u)?.[1] ?? '好评'),
-    ['6', '5', '4', '3', '好评'])
-  assert.match(detail, /反馈 · 好评 1 · 差评 5[^\n]+\n评价 · 差评/u)
+  assert.deepEqual(lines.map(line => line.match(/合成原因 (\d)/u)?.[1] ?? '新差评'),
+    ['新差评', '6', '5', '4', '3'])
+  assert.match(detail, /反馈 · 好评 1 · 差评 6[^\n]+\n评价 · 差评/u)
   assert.match(detail, /\n溯源 · [^\n]+\n管理 · 已启用 · 历史 · 普通$/u)
   assert.doesNotMatch(detail, /synthetic-reviewer|合成原因 1/u)
 })
@@ -122,7 +141,7 @@ test('R2-1、R2-5、R2-9：DSH 注册、宿主位置、常驻排除、已评和�
   const positive = tools.get('memory_mark_remaining_good')
   assert.deepEqual(negative.parameters.required, ['记忆编号', '原因'])
   assert.deepEqual(positive.parameters.properties, {})
-  for (const phrase of ['本身有缺陷', '用错场景', '检索不太准', '适用范围', '过时', 'dreaming 不调用']) {
+  for (const phrase of ['本身有缺陷', '用错场景', '检索不太准', '适用范围', '过时', '应写差评', '同一轮差评旧条、新建现行记忆并关联两条', 'dreaming 不调用']) {
     assert.ok(negative.description.includes(phrase), phrase)
   }
   assert.match(positive.description, /不表示已证明有用，也不表示内容为真/u)
@@ -166,4 +185,50 @@ test('R2-1、R2-5、R2-9：DSH 注册、宿主位置、常驻排除、已评和�
   const empty = await call('memory_search', search('mem:999'))
   assert.doesNotMatch(empty.data.message.content[0].text, /未评价/u)
   assert.match(status.text(), onlyTime)
+})
+
+test('D49：最近维护时间随实际修改和已处理刷新', async t => {
+  const db = fixture(t).open()
+  let now = Date.parse('2026-12-08T00:00:00Z')
+  t.mock.method(Date, 'now', () => now)
+  await assert.rejects(db.create({最近维护时间: '自行填写'}), /参数无效/u)
+  const {id, created_at, last_maintained_at} = await db.create({约定: '原词条'})
+  assert.equal(last_maintained_at, created_at)
+  assert.equal(last_maintained_at, now)
+  db[internal].activate(id)
+  const round = 'd49'
+  assert.ok(db.dreaming.begin(round, {now, recentMs: 1000, batchSize: 1, minBad: 1, maxMs: 60000}).length)
+  const signal = new AbortController().signal
+  const measure = () => 0
+  now++
+  await db.dreaming.maintain(round, {id, action: '修改', key: '约定', original: '原词条', value: '新词条'},
+    signal, measure, 100)
+  assert.equal(db.read(id).last_maintained_at, now)
+  now++
+  db.dreaming.move(round, [id], '历史')
+  assert.equal(db.read(id).last_maintained_at, now)
+  now++
+  db.dreaming.updateResidents(round, [id], [], measure, 100)
+  assert.equal(db.read(id).last_maintained_at, now)
+  const maintained = now
+  for (const result of ['待继续', '暂无法判断']) {
+    now++
+    db.dreaming.mark(round, [{id, result, version: 0}])
+    assert.equal(db.read(id).last_maintained_at, maintained)
+  }
+  db.dreaming.move(round, [id], '历史')
+  db.dreaming.updateResidents(round, [id], [], measure, 100)
+  db.maintenance.setResidents([id])
+  await db.dreaming.maintain(round, {id, action: '修改', key: '约定', original: '新词条', value: '新词条'},
+    signal, measure, 100)
+  assert.equal(db.read(id).last_maintained_at, maintained)
+  now++
+  db.dreaming.mark(round, [{id, result: '已处理', version: 0}])
+  const [row] = db[internal].snapshot().memories
+  assert.equal(row.last_maintained_at, now)
+  assert.equal(row.created_at, created_at)
+  assert.deepEqual(row.content, {约定: '新词条'})
+  now++
+  const createdInDreaming = await db.dreaming.create({约定: '维护中新建'}, round, signal)
+  assert.equal(createdInDreaming.last_maintained_at, createdInDreaming.created_at)
 })

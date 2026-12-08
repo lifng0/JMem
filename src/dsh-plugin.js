@@ -165,7 +165,8 @@ async function collectAssociationCalls(ctx, request) {
   return calls.values()
 }
 
-function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
+function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch, fixtureNow, fixtureDreaming = () => true) {
+  const now = fixtureNow ?? (() => Date.now())
   if (typeof config.directory !== 'string' || !config.directory || typeof config.namespace !== 'function') {
     throw Error('JMem requires an explicit database directory and stable namespace resolver')
   }
@@ -301,7 +302,7 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
     if (typeof namespace !== 'string' || !namespace.trim() || open.has(namespace)) throw Error('JMem agent namespace is missing or already in use')
     const db = openMemory({directory: config.directory, agentId: namespace, embedding, config: {zone: config.zone ?? 'Asia/Shanghai'}})
     const life = new AbortController()
-    const reviews = conversationReviews(db, agent.session.id)
+    const reviews = conversationReviews(db, agent.session.id, now)
     const state = {db, agent, life, namespace, text: '', timer: null, firstStep: true, prefixes: new Map()}
     open.add(namespace)
     sessions.set(agent.session.id, state)
@@ -322,7 +323,7 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
         name: 'jmem-status',
         order: 300,
         text: () => {
-          const time = formatStatusTime(Date.now(), config.zone ?? 'Asia/Shanghai')
+          const time = formatStatusTime(now(), config.zone ?? 'Asia/Shanghai')
           const unrated = reviews.unrated()
           if (!unrated.length) return time
           const visible = new Set(visibleIds(agent.session, undefined, reviews.latest.retrievalId))
@@ -378,7 +379,7 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
             }
             exec.signal.throwIfAborted()
             const detail = name === 'memory_read'
-            rows = rows.map(row => withFeedback(db, row, detail))
+            rows = rows.map(row => withFeedback(db, row, detail ? 'detail' : 'search'))
             const records = rows.map(row => ({id: row.id, digest: digest(renderMemory(row, detail, false))}))
             const full = records.filter((_, i) => rows[i].content)
             const block = renderMemoryBlock(rows, detail) || templates.empty
@@ -425,15 +426,17 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch) {
       // This clock never acquires the dialogue agent's work slot.
       const scheduleDreaming = () => {
         clearTimeout(state.dreamingTimer)
-        if (state.dreamingRun || life.signal.aborted || agent.status !== 'idle') return
+        if (!fixtureDreaming(agent) || state.dreamingRun || life.signal.aborted || agent.status !== 'idle') return
         state.dreamingTimer = setTimeout(() => {
           if (agent.status !== 'idle' || life.signal.aborted) return
           const route = dreaming.route ?? agent.model.current()
           if (route) {
             state.dreamingRun = runDreamingRound({...dreaming, memory: db, residentBudget, route,
-              tokenMeter: ctx.tokenMeter, signal: life.signal,
+              tokenMeter: ctx.tokenMeter, signal: life.signal, now,
               complete: request => collectDreamingTurn(value => ctx.llm.stream(value), {
                 ...request, provider: route.provider, model: route.model,
+                ...(fixtureNow && {messages: [...request.messages.slice(0, 1),
+                  userText(formatStatusTime(now(), config.zone ?? 'Asia/Shanghai')), ...request.messages.slice(1)]}),
                 reasoningEffort: route.reasoningEffort, purpose: 'jmem-dreaming',
               }),
             }).catch(() => {
@@ -500,5 +503,5 @@ export function apply(ctx, config = {}) {
 }
 // Only the isolated host fixture imports this. Production apply has no mock fallback.
 export function applyTestFixture(ctx, config, embedding) {
-  bindPlugin(ctx, config, embedding, config.onReady, config.onSearch)
+  bindPlugin(ctx, config, embedding, config.onReady, config.onSearch, config.now, config.dreamingEnabled)
 }

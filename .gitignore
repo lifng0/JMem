@@ -116,3 +116,6 @@ temp/
 !/scripts/coop-acceptance-provider.js
 !/scripts/coop-acceptance-cases.js
 !/test/coop-acceptance.test.js
+!/scripts/coop-through-p1.js
+!/scripts/coop-through-p1-report.js
+!/test/coop-through-p1.test.js

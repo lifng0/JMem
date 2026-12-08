@@ -5,7 +5,7 @@ export const model = 'deepseek-flash'
 export const provider = 'coop-deepseek'
 export const embeddingModel = 'qwen3.7-text-embedding'
 const embeddingURL = 'https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding'
-const ceilings = {main: 1024, compaction: 2048, 'jmem-association': 400, judge: 80}
+const ceilings = {main: 1024, compaction: 2048, 'jmem-association': 400, judge: 80, 'p1-baseline': 1024}
 
 function wireMessage({role, content, toolCallId}) {
   if (!['system', 'assistant', 'user', 'tool'].includes(role)) throw Error('message-role')

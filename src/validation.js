@@ -1,5 +1,5 @@
 export const fields = Object.freeze({
-  '记忆编号': 'id', '创建时间': 'created_at', '原文位置': 'source',
+  '记忆编号': 'id', '创建时间': 'created_at', '最近维护时间': 'last_maintained_at', '原文位置': 'source',
   '来源会话': 'session_id', '创建时工作目录': 'cwd', '启用状态': 'status',
   '分区': 'partition', '呈现方式': 'presentation', '好评率': 'approval_rate',
 })

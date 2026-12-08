@@ -6,7 +6,7 @@ import {query, passes, rank, idOrder} from './query.js'
 import {normalize} from './embedding.js'
 
 const memoryColumns = `(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, last_maintained_at INTEGER NOT NULL,
   source TEXT, cwd TEXT, status TEXT NOT NULL DEFAULT '待启用',
   partition TEXT NOT NULL DEFAULT '活跃' CHECK(partition IN ('活跃', '历史')),
   presentation TEXT NOT NULL DEFAULT '普通', content TEXT NOT NULL
@@ -64,8 +64,8 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     if (partition.dflt_value !== "'当前'") return
     db.exec(`
       CREATE TABLE memories_jme1 ${memoryColumns};
-      INSERT INTO memories_jme1(id, created_at, source, cwd, status, partition, presentation, content)
-      SELECT id, created_at, source, cwd, status,
+      INSERT INTO memories_jme1(id, created_at, last_maintained_at, source, cwd, status, partition, presentation, content)
+      SELECT id, created_at, last_maintained_at, source, cwd, status,
         CASE partition WHEN '当前' THEN '活跃' ELSE partition END, presentation, content FROM memories;
       INSERT INTO sqlite_sequence(name, seq)
       SELECT 'memories_jme1', seq FROM sqlite_sequence WHERE name = 'memories'
@@ -139,6 +139,10 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       run('INSERT OR IGNORE INTO settings(singleton, agent, model, zone) VALUES(1, ?, ?, ?)', agentId, model, config.zone)
       const stored = state()
       check(stored.agent === agentId && stored.zone === config.zone, '库身份/时区')
+      if (!all('PRAGMA table_info(memories)').some(column => column.name === 'last_maintained_at')) {
+        db.exec(`ALTER TABLE memories ADD COLUMN last_maintained_at INTEGER NOT NULL DEFAULT 0;
+          UPDATE memories SET last_maintained_at = created_at;`)
+      }
       migratePartition()
     })
     db.exec('PRAGMA foreign_keys = ON')
@@ -155,7 +159,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
   function revise() {
     run('UPDATE settings SET revision = revision + 1')
   }
-  const view = `SELECT CAST(id AS TEXT) AS id, created_at, source, cwd, status, partition, presentation, content,
+  const view = `SELECT CAST(id AS TEXT) AS id, created_at, last_maintained_at, source, cwd, status, partition, presentation, content,
     NOT EXISTS (SELECT 1 FROM entries WHERE memory_id = memories.id AND type = 'text' AND vector IS NULL) AS ready
     FROM memories`
   function decode(row) {
@@ -224,9 +228,10 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     const {source, cwd} = metadata(context, parse)
     const id = transaction(() => {
       assertModel()
-      const stmt = db.prepare('INSERT INTO memories(created_at, source, cwd, content) VALUES(?, ?, ?, ?)')
+      const now = Date.now()
+      const stmt = db.prepare('INSERT INTO memories(created_at, last_maintained_at, source, cwd, content) VALUES(?, ?, ?, ?, ?)')
       stmt.setReadBigInts(true)
-      const {lastInsertRowid} = stmt.run(Date.now(), JSON.stringify(source), cwd, JSON.stringify(data))
+      const {lastInsertRowid} = stmt.run(now, now, JSON.stringify(source), cwd, JSON.stringify(data))
       const number = String(lastInsertRowid)
       insertEntries(number, data)
       if (origin) run('INSERT INTO maintenance(memory_id, origin) VALUES(?, ?)', number, JSON.stringify(origin))
@@ -234,7 +239,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         requireRound(round)
         run("UPDATE memories SET status = '已启用' WHERE id = ?", number)
         queueVectorRepair('mem:' + number, round)
-        saveProgress('mem:' + number, round, '已处理', -1, '维护中新建')
+        saveProgress('mem:' + number, round, '已处理', -1, '维护中新建', now)
         logChange(round, '创建', 'mem:' + number, '维护中新建并立即启用')
       }
       revise()
@@ -249,7 +254,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       Object.defineProperty(merged, key, {enumerable: true, configurable: true, value: Object.hasOwn(merged, key)
         ? [merged[key], value].flat() : value})
     }
-    run('UPDATE memories SET content = ? WHERE id = ?', JSON.stringify(merged), id.slice(4))
+    run('UPDATE memories SET content = ?, last_maintained_at = ? WHERE id = ?', JSON.stringify(merged), Date.now(), id.slice(4))
     insertEntries(id.slice(4), delta, previous.content)
   }
   async function append(id, input, token) {
@@ -366,7 +371,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       }
       if (Object.keys(delta).length) appendEntries(memory, delta)
     }
-    run("UPDATE memories SET status = '已启用' WHERE id = ?", id.slice(4))
+    run("UPDATE memories SET status = '已启用', last_maintained_at = ? WHERE id = ? AND status <> '已启用'", Date.now(), id.slice(4))
     run('UPDATE maintenance SET phase = ? WHERE memory_id = ?', proposals === null ? 'relation_pending' : read(id).ready ? 'enabled' : 'relation_vector_pending', id.slice(4))
     revise()
     return true
@@ -460,8 +465,15 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     setResidents(ids) {
       transaction(() => {
         for (const id of ids) check(read(id).status === '已启用', '常驻记忆须先启用')
-        run("UPDATE memories SET presentation = '普通' WHERE presentation = '常驻'")
-        for (const id of ids) run("UPDATE memories SET presentation = '常驻' WHERE id = ?", id.slice(4))
+        const target = new Set(ids)
+        const current = new Set(maintenance.residentIds())
+        const now = Date.now()
+        for (const id of current) {
+          if (!target.has(id)) run("UPDATE memories SET presentation = '普通', last_maintained_at = ? WHERE id = ?", now, id.slice(4))
+        }
+        for (const id of target) {
+          if (!current.has(id)) run("UPDATE memories SET presentation = '常驻', last_maintained_at = ? WHERE id = ?", now, id.slice(4))
+        }
       })
     },
   })
@@ -521,6 +533,11 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         return {good, bad, omitted: good + bad - rows.length, outside: total - good - bad, rows}
       }, false)
     },
+    unaddressedBad(id, maintainedAt) {
+      return all(`SELECT verdict, reason, rated_at FROM reviews
+        WHERE memory_id = ? AND verdict = 'bad' AND rated_at > ?
+        ORDER BY rated_at DESC, id DESC LIMIT 3`, id.slice(4), maintainedAt)
+    },
     recent(id) {
       return all(`SELECT id, CAST(memory_id AS TEXT) AS memory_id, retrieval_id, verdict, reason, rated_at, session_id
         FROM reviews WHERE memory_id = ? ORDER BY rated_at DESC, id DESC LIMIT 5`, id.slice(4)).map(row => ({...row}))
@@ -530,11 +547,12 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     run('INSERT INTO dreaming_changes(time, round, action, memory_id, reason, before, after) VALUES (?, ?, ?, ?, ?, ?, ?)',
       Date.now(), round, action, id.slice(4), reason, JSON.stringify(before ?? null), JSON.stringify(after ?? null))
   }
-  function saveProgress(id, round, result, version, note) {
+  function saveProgress(id, round, result, version, note, now = Date.now()) {
     run(`INSERT INTO dreaming_progress VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(memory_id) DO UPDATE SET round = excluded.round, updated = excluded.updated,
         result = excluded.result, seen_bad = excluded.seen_bad, note = excluded.note`,
-    id.slice(4), round, Date.now(), result, version, note ?? null)
+    id.slice(4), round, now, result, version, note ?? null)
+    if (result === '已处理') run('UPDATE memories SET last_maintained_at = ? WHERE id = ?', now, id.slice(4))
   }
   function queueVectorRepair(id, round) {
     const row = read(id)
@@ -636,7 +654,10 @@ export function openMemory({directory, agentId, embedding, config: options}) {
           const {content: data} = row
           if (remaining.length) data[key] = remaining.length === 1 ? remaining[0] : remaining
           else delete data[key]
-          run('UPDATE memories SET content = ? WHERE id = ?', JSON.stringify(data), id.slice(4))
+          if (JSON.stringify(data[key]) === JSON.stringify(before)) {
+            return {id, action, key, before, after: before}
+          }
+          run('UPDATE memories SET content = ?, last_maintained_at = ? WHERE id = ?', JSON.stringify(data), Date.now(), id.slice(4))
           const vectors = all('SELECT role, raw, vector FROM entries WHERE memory_id = ? AND key = ? AND vector IS NOT NULL',
             id.slice(4), key)
           run('DELETE FROM entries WHERE memory_id = ? AND key = ?', id.slice(4), key)
@@ -668,7 +689,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         return ids.map(id => {
           const before = enabled(id).partition
           if (before !== target) {
-            run('UPDATE memories SET partition = ? WHERE id = ?', target, id.slice(4))
+            run('UPDATE memories SET partition = ?, last_maintained_at = ? WHERE id = ?', target, Date.now(), id.slice(4))
             logChange(round, '移区', id, '调整直接检索范围', before, target)
           }
           return {id, before, after: target, changed: before !== target}
@@ -690,7 +711,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         if (projected > limit && (added.length || removed.length)) return {ok: false, ids, usage, limit, projected}
         for (const [changed, previous, next] of [[added, '普通', '常驻'], [removed, '常驻', '普通']]) {
           for (const id of changed) {
-            run('UPDATE memories SET presentation = ? WHERE id = ?', next, id.slice(4))
+            run('UPDATE memories SET presentation = ?, last_maintained_at = ? WHERE id = ?', next, Date.now(), id.slice(4))
             logChange(round, '调整常驻', id, next === '常驻' ? '加入常驻评估名单' : '移出常驻评估名单', previous, next)
           }
         }
@@ -704,7 +725,8 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       activate(id, partition = '活跃') {
         check(['活跃', '历史'].includes(partition), '分区')
         read(id)
-        run("UPDATE memories SET status = '已启用', partition = ? WHERE id = ?", partition, id.slice(4))
+        run(`UPDATE memories SET status = '已启用', partition = ?, last_maintained_at = ?
+          WHERE id = ? AND (status <> '已启用' OR partition <> ?)`, partition, Date.now(), id.slice(4), partition)
       },
       dreamingRecords() {
         return {
