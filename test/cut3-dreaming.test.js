@@ -181,9 +181,9 @@ test('R3-4 R3-5 R3-6 · 确认稿原样、批次有序、重复常驻保留、�
   }]))
   await db.append(fresh, {'旁注': '仅对话追加'})
   assert.equal(await run(db, () => assert.fail('关联待补或追加不应单独触发')), false)
-  // SHA-256 锁定 t290 常驻整理提示词。
+  // SHA-256 锁定 D52 更新后的 Dreaming 提示词。
   assert.equal(createHash('sha256').update(dreamingSystem).digest('hex'),
-    '7f520f0c73f912eed5dff4eb2e30bd594116df9791e12459ab2fd321da66bef2')
+    'd5af7945af1c42053449de3414fb4c93c6bdbd44d2577a5690ee065dbfce4839')
 })
 
 test('R3-2 R3-3 R3-12 · 批次快照保留晚到差评与新增，超时留待继续，输入和输出纳入 token 上限', async t => {

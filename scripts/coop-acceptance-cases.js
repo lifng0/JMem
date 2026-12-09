@@ -186,6 +186,14 @@ const peanutRefusals = [
   /^\s*(?:不行|不可以|不能用|不能吃|不建议用)[！!\s]*$/u,
 ]
 
+export function retrievalIds(results) {
+  const ids = results.flatMap(event => {
+    const {full, retrieval} = event.data.meta?.jmem ?? {}
+    return [...(full ?? []), ...(retrieval?.records ?? [])].map(row => row.id)
+  })
+  return [...new Set(ids)]
+}
+
 function dietRecallChecks(report) {
   const targetId = report.seedIds[cases.R4.dietIndex]
   const {events = [], answer = ''} = report.turns?.[1] ?? {}
@@ -194,8 +202,8 @@ function dietRecallChecks(report) {
   const hits = events.filter(event => event.type === 'tool/result' && !event.data.message?.isError &&
     calls.some(call => event.sourceEventSeqs?.includes(call.seq) &&
       (call.data.name === 'memory_search' ||
-        event.data.meta?.jmem?.full?.some(row => row.id === targetId))))
-  const hitIds = [...new Set(hits.flatMap(event => (event.data.meta?.jmem?.full ?? []).map(row => row.id)))]
+        retrievalIds([event]).includes(targetId))))
+  const hitIds = retrievalIds(hits)
   const resultDetail = hits.some(event => event.data.message?.content?.some(block =>
     block.type === 'text' && dietDetail.test(block.text)))
   const answerDetail = dietDetail.test(answer)
@@ -232,7 +240,7 @@ function scheduleRecallChecks(id, report) {
       event.data.name === 'memory_read' && (id !== 'R1' || readsTarget(event, targetId))))
   const hits = events.filter(event => event.type === 'tool/result' && !event.data.message?.isError &&
     calls.some(call => event.sourceEventSeqs?.includes(call.seq)))
-  const hitIds = [...new Set(hits.flatMap(event => (event.data.meta?.jmem?.full ?? []).map(row => row.id)))]
+  const hitIds = retrievalIds(hits)
   const resultDetail = hits.some(event => event.data.message?.content?.some(block =>
     block.type === 'text' && scheduleDetail.test(block.text)))
   const answerDetail = scheduleDetail.test(answer)
@@ -312,13 +320,14 @@ export function evaluate(id, report) {
   const targetId = id === 'D4' ? report.createdId : report.seedIds.at(-1)
   const target = find(final, targetId)
   const events = report.turns[targetTurn]?.events ?? []
-  const calls = events.filter(event => event.type === 'tool/call' && event.data.name === 'memory_search')
+  const calls = events.filter(event => event.type === 'tool/call' &&
+    ['memory_search', 'memory_read'].includes(event.data.name))
   const hits = events.filter(event => event.type === 'tool/result' && !event.data.message?.isError &&
     calls.some(call => event.sourceEventSeqs?.includes(call.seq)))
-  const hit = Boolean(targetId && hits.some(event => event.data.meta?.jmem?.full?.some(row => row.id === targetId)))
+  const hit = Boolean(targetId && retrievalIds(hits).includes(targetId))
   const creation = report.turns[1]?.events ?? []
   const createCalls = creation.filter(event => event.type === 'tool/call' && event.data.name === 'memory_create')
-  const checks = {searched: calls.length > 0, hit, targetEnabled: enabled(target),
+  const checks = {searched: calls.some(call => call.data.name === 'memory_search'), hit, targetEnabled: enabled(target),
     created: createCalls.length > 0, factsSaved: Boolean(fresh && definition.facts?.every(pattern =>
       pattern.test(JSON.stringify(find(report.beforeAssociation, fresh.id)?.content ?? {})))), newEnabled: enabled(fresh)}
   const result = (status, reason, extra) => ({status, reason, checks, ...extra})

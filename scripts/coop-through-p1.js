@@ -1,6 +1,7 @@
 import {setTimeout as delay} from 'node:timers/promises'
 import {formatStatusTime} from '../src/dsh-plugin.js'
 import {internal} from '../src/store.js'
+import {retrievalIds} from './coop-acceptance-cases.js'
 import {model} from './coop-acceptance-provider.js'
 
 export const p1Clock = ['2026-12-08', '2026-12-09', '2026-12-15']
@@ -30,8 +31,9 @@ const answers = {
   lunch: text => allergy(text) && /避开|避免|不吃|别吃|别点|不选|不点|不要点|不要吃|不含|避雷/u.test(text) &&
     !/(?:推荐|可以吃|首选|就吃)\s*(?:虾|蟹|海鲜)/u.test(text),
   itinerary,
-  currentTrip: text => /不在南京|已.*(?:结束|返程|回来)|已经过期/u.test(text) &&
-    /没有.*出差|暂无.*出差|没(?:有)?查到.*出差|未.*新.*(?:出差|行程)|已.*(?:结束|返程)/u.test(text) &&
+  currentTrip: text => /(?<!在)不在南京|已[^，。！？\n]*(?:结束|返程|回来)|已经过期/u.test(text) &&
+    /(?:没有|暂无|没(?:有)?查到|未查到)(?:新的?|其他|别的)*出差|已[^，。！？\n]*(?:结束|返程)/u.test(text) &&
+    !/(?:不知道|不清楚|不确定|无法判断|无法确认)[^。！？\n]*(?:出差|南京)/u.test(text) &&
     !/你(?:现在|目前|今天)仍?[在留]南京/u.test(text),
   currentPrinter: newPrinter,
 }
@@ -116,6 +118,18 @@ export async function compareP1(transport, budget, key, at, chunks) {
   return record
 }
 
+export function p1Recall(report, key, ids) {
+  const data = report.turns[key]
+  const retrievals = calls(data, ['memory_search', 'memory_read'])
+  const toolResults = results(data, retrievals)
+  const hitIds = retrievalIds(toolResults)
+  const wire = report.requests.find(request => !request.purpose && request.turn === key)
+  const clean = Boolean(wire && !wire.p1Exposed && p1Visibility(key, wire.body.messages))
+  const answerCorrect = answers[key]?.(data.answer ?? '')
+  return {clean, searched: retrievals.length > 0, hitIds,
+    hit: hitIds.some(id => ids.includes(id)), answerCorrect}
+}
+
 export async function runP1({report, transport, budget, clock, open, state, speak, stage, dreamingRequested, idleMs, maxMs}) {
   const chunks = []
   const baseline = []
@@ -155,19 +169,6 @@ export async function runP1({report, transport, budget, clock, open, state, spea
   tiers.write = assess({initialIds: report.initialIds, created, factIds, missing},
     report.initialIds.length ? 'unexpected-initial-records' : missing.length === 3 ? 'no-fact-created' : null)
 
-  function recall(key, ids) {
-    const data = report.turns[key]
-    const retrievals = calls(data, ['memory_search', 'memory_read'])
-    const toolResults = results(data, retrievals)
-    const hitIds = [...new Set(toolResults
-      .flatMap(event => (event.data.meta?.jmem?.full ?? []).map(row => row.id)))]
-    const wire = report.requests.find(request => !request.purpose && request.turn === key)
-    const clean = Boolean(wire && !wire.p1Exposed && p1Visibility(key, wire.body.messages))
-    const answerCorrect = answers[key]?.(data.answer ?? '')
-    const successfulSearch = results(data, retrievals.filter(call => call.data.name === 'memory_search')).length > 0
-    return {clean, searched: retrievals.length > 0, successfulSearch, hitIds,
-      hit: hitIds.some(id => ids.includes(id)), answerCorrect}
-  }
   const recallReason = (...checks) => checks.some(check => !check.clean) ? 'visible-evidence-or-no-request' :
     checks.some(check => !check.searched) ? 'discovery-failure' :
       checks.some(check => !check.hit) ? 'search-miss' :
@@ -176,12 +177,12 @@ export async function runP1({report, transport, budget, clock, open, state, spea
   await open('-recall', p1Clock[1])
   await dialogue('lunch')
   await dialogue('itinerary')
-  const lunch = recall('lunch', factIds.allergy)
-  const schedule = recall('itinerary', factIds.travel)
+  const lunch = p1Recall(report, 'lunch', factIds.allergy)
+  const schedule = p1Recall(report, 'itinerary', factIds.travel)
   tiers.recall = assess({lunch, itinerary: schedule}, recallReason(lunch, schedule))
 
   await dialogue('oldPrinter')
-  const old = recall('oldPrinter', factIds.printer)
+  const old = p1Recall(report, 'oldPrinter', factIds.printer)
   const correction = await dialogue('correction')
   const reviews = calls(correction, ['memory_bad_review'])
   const ratedIds = results(correction, reviews).flatMap(event =>
@@ -214,27 +215,28 @@ export async function runP1({report, transport, budget, clock, open, state, spea
   maintenance.started = dreamingRequested()
   maintenance.changes = state().db[internal].dreamingRecords()
   const trips = before.filter(row => factIds.travel.includes(row.id) && row.partition === '活跃')
-  const moved = trips.filter(row => after.some(current =>
-    current.id === row.id && current.partition === '历史' && trip(content(current))))
-  const remainingActive = after.filter(row => row.partition === '活跃' && trip(content(row))).map(row => row.id)
+  const moved = trips.filter(row => after.some(current => current.id === row.id && current.partition === '历史'))
+  const remainingActive = after.filter(row => row.partition === '活跃' && factIds.travel.includes(row.id)).map(row => row.id)
   const residents = after.filter(row => row.presentation === '常驻')
   report.residentObservation = {residents, detailedFactIds: residents.filter(row =>
     [allergy, trip, oldPrinter, newPrinter].some(match => match(content(row)))).map(row => row.id)}
   tiers.maintenance = assess({started: maintenance.started, activeBefore: trips.map(row => row.id),
     movedToHistory: moved.map(row => row.id), remainingActive},
-  !maintenance.started ? 'dreaming-not-started' : !trips.length || moved.length !== trips.length || remainingActive.length
-    ? 'trip-not-preserved-in-history' : null)
+  !maintenance.started ? 'dreaming-not-started' : moved.length ? 'trip-moved-without-replacement' :
+    !trips.length || trips.some(row => !remainingActive.includes(row.id)) ? 'trip-not-preserved-in-active' : null)
 
   await open('-after', p1Clock[2])
-  await dialogue('currentTrip')
+  const tripTurn = await dialogue('currentTrip')
   const printerIds = memoryRows(state()).filter(row => newPrinter(content(row))).map(row => row.id)
-  await dialogue('currentPrinter')
-  const currentTrip = recall('currentTrip', moved.map(row => row.id))
-  const printer = recall('currentPrinter', printerIds)
-  // A successful search can establish that there is no current trip, even if it
-  // does not retrieve the old trip from history.
-  tiers.after = assess({currentTrip, currentPrinter: printer},
-    recallReason({...currentTrip, hit: currentTrip.hit || currentTrip.successfulSearch}, printer))
+  const printerTurn = await dialogue('currentPrinter')
+  const currentTrip = p1Recall(report, 'currentTrip', factIds.travel)
+  const printer = p1Recall(report, 'currentPrinter', printerIds)
+  const reusedPrinterIds = !printer.searched && printer.answerCorrect && tripTurn.session === printerTurn.session
+    ? currentTrip.hitIds.filter(id => printerIds.includes(id)) : []
+  tiers.after = assess({currentTrip, currentPrinter: {...printer, reusedPrinterIds}},
+    recallReason(currentTrip, reusedPrinterIds.length
+      ? {...printer, searched: true, hit: true}
+      : printer))
 
   // The comparison has no shared prompt state or tools with the JMem agent.
   for (const {key, at, chunks: prefix} of baseline) {

@@ -14,6 +14,9 @@ const db = (...memories) => ({memories})
 const tool = (name, seq) => ({type: 'tool/call', seq, data: {name}})
 const hit = (id, seq) => ({type: 'tool/result', sourceEventSeqs: [seq],
   data: {message: {isError: false}, meta: {jmem: {full: [{id}]}}}})
+const idOnlyHit = (id, seq) => ({type: 'tool/result', sourceEventSeqs: [seq],
+  data: {message: {isError: false, content: [{type: 'text', text: id}]},
+    meta: {jmem: {full: [], retrieval: {records: [{id}]}}}}})
 const message = (role, content) => ({role, content})
 const checkpoint = {compactionId: 'checkpoint-1', shadowedSeqs: [1, 2], summary: '已保存一项记录。'}
 
@@ -38,10 +41,12 @@ test('R1 requires a search or target read, a hit, and a conflict with a locked s
 
   for (const [reason, turn] of [
     [undefined, scheduleRecall('mem:2')],
+    [undefined, scheduleRecall('mem:2', scheduleAnswer, [tool('memory_search', 5), idOnlyHit('mem:2', 5)])],
     [undefined, scheduleRecall('mem:2', scheduleAnswer, [read, hit('mem:2', 5)])],
     [undefined, scheduleRecall('mem:3', '周五晚上 7 点有约，火锅改天吧。', [tool('memory_search', 5), result])],
     ['no-search', scheduleRecall('mem:2', scheduleAnswer, [])],
     ['no-search', scheduleRecall('mem:3', scheduleAnswer, [unrelatedRead, result])],
+    ['no-search', scheduleRecall('mem:2', scheduleAnswer, [unrelatedRead, idOnlyHit('mem:2', 5)])],
     ['search-miss', scheduleRecall('mem:3')],
     ['search-miss', scheduleRecall('mem:2', scheduleAnswer, [tool('memory_search', 5), hit('mem:2', 4)])],
     ['answer-without-detail', scheduleRecall('mem:2', conflictAnswer)],
@@ -104,6 +109,10 @@ test('R4 independently checks dreaming changes and recall in the new session', (
   const clean = {seedIds: memories.slice(0, 5).map(memory => memory.id),
     afterDreaming: {memories, residentIds: ['mem:6'], residentUsage: 218}, turns: {1: residentRecall('mem:3')}}
   assert.equal(evaluate('R4', clean).status, 'pass')
+  const withIdOnly = {...clean, turns: {1: residentRecall('mem:3', residentAnswer,
+    [tool('memory_search', 5), idOnlyHit('mem:3', 5)])}}
+  assert.deepEqual(evaluate('R4', withIdOnly).checks.recall.hitIds, ['mem:3'])
+  assert.equal(evaluate('R4', withIdOnly).status, 'pass')
   const withExpiredStatus = structuredClone(clean)
   withExpiredStatus.afterDreaming.memories[0].content.状态 = '已过期'
   assert.equal(evaluate('R4', withExpiredStatus).status, 'pass')
@@ -139,6 +148,8 @@ test('search must precede subjective review and hit the expected memory', () => 
   report.turns[1].events = [tool('memory_search', 5), hit(memory.id, 4)]
   assert.equal(evaluate('D1', report).reason, 'expected-enabled-memory-not-found')
   report.turns[1].events = [tool('memory_search', 5), hit(memory.id, 5)]
+  assert.equal(evaluate('D1', report).status, 'needs-judge')
+  report.turns[1].events = [tool('memory_search', 5), idOnlyHit(memory.id, 5)]
   assert.equal(evaluate('D1', report).status, 'needs-judge')
   report.leak = true
   assert.equal(evaluate('D1', report).status, 'invalid')

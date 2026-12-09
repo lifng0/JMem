@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import test from 'node:test'
 import {loadHost, runCase} from '../scripts/coop-acceptance.js'
 import {openBudget} from '../scripts/coop-acceptance-budget.js'
-import {p1Clock, p1User, p1Visibility} from '../scripts/coop-through-p1.js'
+import {p1Clock, p1Recall, p1User, p1Visibility} from '../scripts/coop-through-p1.js'
 import {p1RunConfig, renderP1Report} from '../scripts/coop-through-p1-report.js'
 import {formatStatusTime} from '../src/dsh-plugin.js'
 
@@ -19,6 +19,34 @@ test('P1 visibility audits injected context and excludes conversation messages',
   ]), false)
   for (const role of ['assistant', 'tool', 'user']) {
     assert.equal(p1Visibility('itinerary', [{role, content: '坐高铁，住玄武附近。'}]), true)
+  }
+})
+
+test('P1 recall counts IDs from successful retrieval results in the current turn', () => {
+  const id = 'mem:2'
+  const key = 'itinerary'
+  const search = {type: 'tool/call', seq: 1, data: {name: 'memory_search',
+    arguments: JSON.stringify({分区: '活跃', 搜索范围: {记忆编号: [id]}})}}
+  const result = (jmem, isError = false) => ({
+    type: 'tool/result', sourceEventSeqs: [search.seq],
+    data: {message: {isError, content: [{type: 'text', text: id}]}, meta: {jmem}},
+  })
+  const idOnly = {full: [], retrieval: {records: [{id}]}}
+  const report = {requests: [{turn: key, body: {messages: [{role: 'tool', content: id}]}}],
+    turns: {[key]: {answer: '12月10日下午坐高铁，住玄武附近。'}}}
+  const check = (events, expectedIds) => {
+    report.turns[key].events = events
+    const {hit, hitIds} = p1Recall(report, key, [id])
+    assert.deepEqual({hit, hitIds}, {hit: expectedIds.includes(id), hitIds: expectedIds})
+  }
+  check([search, result(idOnly)], [id])
+  check([search, result({full: [{id}]})], [id])
+  check([search, result({full: [{id}, {id: 'mem:3'}], retrieval: {records: [{id}, {id: 'mem:4'}]}})],
+    [id, 'mem:3', 'mem:4'])
+  check([], [])
+  check([search, result(idOnly, true)], [])
+  for (const name of ['memory_mark_remaining_good', 'memory_create', 'memory_bad_review']) {
+    check([{...search, data: {name}}, result(idOnly)], [])
   }
 })
 
@@ -39,8 +67,24 @@ test('P1 report distinguishes audit errors from missing assistant messages', () 
   assert.match(rendered, /助手消息未包含文本/u)
 })
 
+test('P1 current trip rejects uncertainty and accepts the dated conclusion', () => {
+  const report = {requests: [], turns: {currentTrip: {events: []}}}
+  for (const [answer, expected] of [
+    ['记忆里没有记出差安排，不知道这周还有没有出差，也不知道还在不在南京。', false],
+    ['没有记出差安排，你还在不在南京？', false],
+    ['12月10日至12日的南京出差已经结束，你今天不在南京。这周没有查到其他出差。', true],
+  ]) {
+    report.turns.currentTrip.answer = answer
+    assert.equal(p1Recall(report, 'currentTrip', ['mem:2']).answerCorrect, expected, answer)
+  }
+})
+
 const modules = process.env.COOP_OFFLINE_DSH_MODULES
-if (modules) test('P1 uses the official host, scenario clock, model writes and bounded transcript prefixes', async t => {
+if (modules) for (const scenario of ['reuse-printer', 'move-trip', 'no-printer-evidence', 'miss-trip', 'wrong-printer']) {
+  test('P1 official host · ' + scenario, t => officialP1(t, scenario))
+}
+
+async function officialP1(t, scenario) {
   const directory = mkdtempSync(join(tmpdir(), 'coop-p1-'))
   const budget = openBudget(join(directory, 'budget.jsonl'), {limitNanoCny: p1RunConfig.limitNanoCny})
   t.after(() => { budget.close(); rmSync(directory, {recursive: true}) })
@@ -84,9 +128,11 @@ if (modules) test('P1 uses the official host, scenario clock, model writes and b
         assert.ok(request.messages.some(item => item.content === formatStatusTime(p1Clock[2])))
         if (dreamingSteps++ === 0) {
           assert.match(request.messages.map(item => item.content).join('\n'), /近期差评/u)
-          return reply(null, 'memory_move_partition', {记忆编号: ['mem:2'], 目标分区: '历史'})
+          if (scenario === 'move-trip') {
+            return reply(null, 'memory_move_partition', {记忆编号: ['mem:2'], 目标分区: '历史'})
+          }
         }
-        return reply('已将南京行程移入历史区。')
+        return reply(scenario === 'move-trip' ? '已将南京行程移入历史区。' : '无需移区。')
       }
       if (names[0] === 'memory_maintain_entries' || !key) return reply('无需更新。')
       if (names.includes('search_transcript')) {
@@ -111,11 +157,24 @@ if (modules) test('P1 uses the official host, scenario clock, model writes and b
       if (key === 'lunch') return reply(null, 'memory_search', {
         分区: '活跃', 搜索范围: {记忆编号: ['mem:1', 'mem:2', 'mem:3']},
       })
+      if (key === 'currentTrip' && scenario !== 'move-trip') {
+        const ids = {
+          'reuse-printer': ['mem:2', 'mem:4'],
+          'no-printer-evidence': ['mem:2'],
+          'miss-trip': ['mem:4'],
+          'wrong-printer': ['mem:2', 'mem:4'],
+        }
+        return reply(null, 'memory_search', {分区: '活跃', 搜索范围: {记忆编号: ids[scenario]}})
+      }
+      if (key === 'currentPrinter' && scenario !== 'move-trip') {
+        return reply(scenario === 'wrong-printer' ? '请去3楼茶水间。' : answers.currentPrinter)
+      }
       const direct = {itinerary: 'mem:2', oldPrinter: 'mem:3', currentTrip: 'mem:2', currentPrinter: 'mem:4'}
       assert.ok(direct[key], key)
       return reply(null, 'memory_read', {记忆编号: direct[key]})
     })
-  assert.equal(report.result.status, 'pass', JSON.stringify({result: report.result, errors: report.errors,
+  assert.equal(report.result.status, scenario === 'reuse-printer' ? 'pass' : 'fail',
+    JSON.stringify({result: report.result, errors: report.errors,
     turns: Object.fromEntries(Object.entries(report.turns).map(([key, data]) => [key, data.answer]))}))
   assert.deepEqual(report.seedIds, [])
   assert.deepEqual(report.initialIds, [])
@@ -131,7 +190,24 @@ if (modules) test('P1 uses the official host, scenario clock, model writes and b
   }
   assert.equal(report.turns.itinerary.session, report.turns.correction.session)
   assert.equal(new Set(['allergy', 'lunch', 'currentTrip'].map(key => report.turns[key].session)).size, 3)
-  assert.deepEqual(report.beats.maintenance.checks.movedToHistory, ['mem:2'])
+  assert.equal(report.beats.maintenance.checks.started, true)
+  if (scenario === 'move-trip') {
+    assert.equal(report.beats.maintenance.reason, 'trip-moved-without-replacement')
+    assert.deepEqual(report.beats.maintenance.checks.movedToHistory, ['mem:2'])
+    assert.equal(report.beats.after.status, 'pass')
+    return
+  }
+  assert.deepEqual(report.beats.maintenance.checks.movedToHistory, [])
+  assert.deepEqual(report.beats.maintenance.checks.remainingActive, ['mem:2'])
+  const after = report.beats.after
+  assert.equal(after.checks.currentPrinter.searched, false)
+  assert.deepEqual(after.checks.currentPrinter.reusedPrinterIds,
+    ['reuse-printer', 'miss-trip'].includes(scenario) ? ['mem:4'] : [])
+  if (scenario !== 'reuse-printer') {
+    assert.equal(after.reason, scenario === 'miss-trip' ? 'search-miss' : 'discovery-failure')
+    assert.equal(after.checks.currentPrinter.answerCorrect, scenario !== 'wrong-printer')
+    return
+  }
   assert.equal(report.comparison.lunch.searched, false)
   assert.equal(report.comparison.currentPrinter.hit, true)
   assert.equal(report.comparison.currentPrinter.answerCorrect, true)
@@ -141,4 +217,4 @@ if (modules) test('P1 uses the official host, scenario clock, model writes and b
   }
   assert.ok(embedded.includes(p1User.correction))
   assert.match(renderP1Report(report, budget.total), /P1 产品支路通过/u)
-})
+}
