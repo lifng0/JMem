@@ -85,7 +85,7 @@ test('5.1 搜索和读取共用正文格式，管理行仅在按编号读取时�
     assert.match(output, /反馈 · 尚无评价\n溯源 ·/u)
   }
   assert.doesNotMatch(search, /^管理 ·/mu)
-  assert.match(search, /\n记忆状态 · 未评价：/u)
+  assert.match(search, /\n记忆状态 · 本批未标：/u)
   assert.doesNotMatch(detail, /记忆状态 ·/u)
   assert.match(detail, /^溯源 · .*\n管理 · 已启用 · 活跃 · 普通$/mu)
 })

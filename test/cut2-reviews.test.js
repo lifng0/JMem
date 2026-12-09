@@ -35,13 +35,13 @@ test('R2-2 至 R2-5：校验、批量好评、原事件改评、持久化及跨�
   const firstTime = Date.parse('2026-12-06T06:00:00Z')
   let now = firstTime
   t.mock.method(Date, 'now', () => now)
-  assert.match(await tools.memory_mark_remaining_good({}), /已标为好评：mem:[12]、mem:[12]/u)
+  assert.match(await tools.memory_mark_remaining_good({}), /已标未见问题：mem:[12]、mem:[12]/u)
   const [original] = db.reviews.recent(a)
   assert.equal(original.rated_at, firstTime)
   assert.equal(original.session_id, 'synthetic-reviewer')
   assert.equal(original.reason, null)
   now += 1000
-  assert.match(await tools.memory_bad_review(bad(a, '记录错误')), /好评改为差评/u)
+  assert.match(await tools.memory_bad_review(bad(a, '记录错误')), /未见问题改为差评/u)
   assert.match(await tools.memory_mark_remaining_good({}), /没有新标记/u)
   const reopened = f.open()
   assert.deepEqual(reopened.reviews.recent(a), [{...original, verdict: 'bad', reason: '记录错误', rated_at: now}])
@@ -58,7 +58,7 @@ test('R2-2 至 R2-5：校验、批量好评、原事件改评、持久化及跨�
   assert.deepEqual(reopened.reviews.stats(a), {good: 1, bad: 1})
 })
 
-test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详情最近五条', async t => {
+test('R2-6 至 R2-8、R2-10：搜索布局和本批未标行、反馈统计及详情最近五条', async t => {
   const db = fixture(t).open()
   let now = Date.parse('2026-12-06T06:00:00Z')
   t.mock.method(Date, 'now', () => now)
@@ -71,8 +71,8 @@ test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详�
   assert.equal(initial.split(templates.heading).length - 1, 1)
   assert.match(initial, /约定：蓝色卡片\n系统 · [^\n]+\n反馈 · 尚无评价\n溯源 · /u)
   assert.doesNotMatch(initial, /管理 ·|好评率/u)
-  assert.match(initial, /记忆状态 · 未评价：mem:[12]、mem:[12] · 限最近一次检索 · 允许暂不评价$/u)
-  assert.doesNotMatch(await tools.memory_search(search('mem:999')), /未评价/u)
+  assert.match(initial, /记忆状态 · 本批未标：mem:[12]、mem:[12] · 限最近一次检索 · 可不标$/u)
+  assert.doesNotMatch(await tools.memory_search(search('mem:999')), /本批未标/u)
   assert.match(await tools.memory_mark_remaining_good(), /没有新标记/u)
   for (let n = 1; n <= 6; n++) {
     now += 1000
@@ -107,6 +107,7 @@ test('R2-6 至 R2-8、R2-10：搜索布局和未评价行、反馈统计及详�
   assert.match(ref, /^mem:1\n\n记忆状态/u)
   assert.doesNotMatch(ref, /系统 ·|反馈 ·|评价 ·|记忆数据/u)
   const detail = await tools.memory_read({记忆编号: a})
+  assert.match(detail, /约定：蓝色卡片/u)
   const lines = detail.split('\n').filter(line => line.startsWith('评价 ·'))
   assert.equal(lines.length, 5)
   assert.deepEqual(lines.map(line => line.match(/合成原因 (\d)/u)?.[1] ?? '新差评'),
@@ -162,7 +163,11 @@ test('R2-1、R2-5、R2-9：DSH 注册、宿主位置、常驻排除、已评和�
   const older = await call('memory_search', search(a))
   const latest = await call('memory_search', search(a, b))
   assert.match(latest.data.message.content[0].text, /(?:^|\n)mem:1(?:\n|$)/u)
-  assert.match(status.text(), /北京时间\n记忆状态 · 未评价：mem:[12]、mem:[12] · 限最近一次检索 · 允许暂不评价$/u)
+  assert.doesNotMatch(latest.data.message.content[0].text, /蓝色卡片/u)
+  const detail = await call('memory_read', {记忆编号: a})
+  assert.match(detail.data.message.content[0].text, /约定：蓝色卡片/u)
+  assert.doesNotMatch(detail.data.message.content[0].text, /本批未标/u)
+  assert.match(status.text(), /北京时间\n记忆状态 · 本批未标：mem:[12]、mem:[12] · 限最近一次检索 · 可不标$/u)
   await assert.rejects(call('memory_bad_review', bad(resident, '常驻项')), /最近一次检索/u)
 
   session.surface.nodes = [older.seq]
@@ -174,16 +179,16 @@ test('R2-1、R2-5、R2-9：DSH 注册、宿主位置、常驻排除、已评和�
   latest.data.message.content = content
 
   await call('memory_bad_review', bad(a, '合成缺陷'))
-  assert.match(status.text(), /未评价：mem:2 · 限最近一次检索/u)
+  assert.match(status.text(), /本批未标：mem:2 · 限最近一次检索/u)
   assert.equal(state.db.reviews.recent(a)[0].session_id, session.id)
   await call('memory_mark_remaining_good', {})
   assert.match(status.text(), onlyTime)
   assert.deepEqual(state.db.reviews.stats(b), {good: 1, bad: 0})
   assert.deepEqual(state.db.reviews.stats(resident), {good: 0, bad: 0})
   await call('memory_search', search(b))
-  assert.match(status.text(), /未评价：mem:2 · 限最近一次检索/u)
+  assert.match(status.text(), /本批未标：mem:2 · 限最近一次检索/u)
   const empty = await call('memory_search', search('mem:999'))
-  assert.doesNotMatch(empty.data.message.content[0].text, /未评价/u)
+  assert.doesNotMatch(empty.data.message.content[0].text, /本批未标/u)
   assert.match(status.text(), onlyTime)
 })
 

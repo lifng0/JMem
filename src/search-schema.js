@@ -42,6 +42,7 @@ const match = (value, description, sample) => ({
   description: example(description + ' 每条填值，可加权重。', {'值': sample}),
 })
 export const matchingGuide = '匹配用于相似查找和排序。每个词条填 {值,权重?}，如 {"场景":{"值":"项目讨论"}}。普通文本按键和值的相似程度比较，不要求文字完全相同。专用类型各按其规则比较。系统编号、创建时间、目录只比较对应字段。值可单个或列表。完全相同的查询原值先去重，再逐值取最佳匹配后平均，可复用同一已存值，无需全部命中。重复填值不会增加重要性，需要调整重要性时用权重。跨类型不匹配，缺失计零，额外内容不扣分。权重为有限正数，默认 1。相关分不是概率。'
+export const partitionGuide = '每次搜索都要指定分区。默认先搜活跃，现行记忆更容易排进结果，但搜不到历史区。活跃不够，或要查旧过程、旧版或依据时，再查历史。所有区覆盖更全，但候选更多、更慢，旧记录可能把现行记忆挤出结果。不要因为不确定就选所有区。'
 const conditions = (properties, additionalProperties, description) => ({
   type: 'object', description, properties, propertyNames: string, additionalProperties,
 })
@@ -49,9 +50,9 @@ export function searchParameters(types) {
   return {
     ...object({
       '分区': {type: 'string', enum: partitions,
-        description: '活跃优先检索，可含多版本、冲突和未核验信息。分区不保证为真或最终结论。历史保留有追溯价值的旧过程，仍可检索。历史不代表错误或无用。不按创建早晚机械分区，也不按最新创建覆盖事实。一般先填活跃，查过程用历史，兼顾或不确定填所有区。例："活跃"。'},
+        description: '活跃优先检索，可含多版本、冲突和未核验信息。分区不保证为真或最终结论。历史保留有追溯价值的旧过程，仍可检索。历史不代表错误或无用。不按创建早晚机械分区，也不按最新创建覆盖事实。' + partitionGuide + '例："活跃"。'},
       '搜索范围': conditions({
-        '记忆编号': {...list(mem), description: example('按稳定编号限制范围。填写编号列表，单项也用列表。', ['mem:1'])},
+        '记忆编号': {...list(mem), description: example('检索时按稳定编号做硬过滤。填写编号列表，单项也用列表。此字段不能代替按编号读取。已知编号、只取这一条时用 memory_read。', ['mem:1'])},
         '来源会话': {...list(string), description: example('按已知会话标识限制来源。填写非空文本列表，单项也用列表。', ['synthetic-a'])},
         '创建时间': {...intervals, description: example('按写入时间筛选。直接填双端点区间列表，多段任选。', [[on, until]])},
         '创建时工作目录': {...directories, description: example('按写入来源目录筛选，精确或包含子目录二选一。后者也含目录自身。', {'包含子目录': [folder]})},

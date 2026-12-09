@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {errors, fields, InputError, check, object, string} from './validation.js'
 import {systemTypes} from './query.js'
-import {matchingGuide, searchExample, searchParameters} from './search-schema.js'
+import {matchingGuide, partitionGuide, searchExample, searchParameters} from './search-schema.js'
 import {StoreError} from './store.js'
 
 export const keyValueDefinition = `一条内容词条写成「键：值」。键说明这条词条回答的是哪一种问题，值才是这个问题的具体答案。键要能在许多条记忆里反复使用，例如时间、步骤、补办策略、执行人、对象、约定、场景、适用条件、沟通偏好；它可以比「约定」更细，写成「错误码约定」，但里面不能出现只属于这一次的对象，包括人名、项目名、编号、日期、路径和具体事件。判断方法是：把值换成同类的另一份具体内容，键仍然成立，这个键才对。值里放名称、事实、原话、时间、路径，或关联用的记忆编号；以后要靠它找到「是谁、是哪件事、是哪一条记忆」的东西，都必须写在值里。同一类的多个具体内容，共用一个键、用列表保存，不要为每个对象另起一个键。系统键不能当内容键用。键名只写普通文本，\`time:\`、\`path:\`、\`mem:\` 这类格式只出现在整个值上。可分开的维度要分开写，比如谁、做什么、何时、在什么条件下适用，各自成条，不要把「张三」只埋在键名里，也不要只埋在一句很长的事件叙述里而不单列；不知道的信息不要补，本来不可拆的一句话也不要硬拆。
@@ -40,11 +40,11 @@ export const definitions = Object.freeze({
     }}, ['内容']),
   },
   memory_search: {
-    description: '按指定分区搜索已启用记忆。一般先查活跃，查原因、过程、旧版或依据用历史，需兼顾或不确定时选所有区。分区与全部硬范围取交集，待启用记忆请按编号读取。匹配词条用于相似查找和排序，低相关结果仅供参考。宿主提供已可见编号时，对应结果只返回编号。详见 memory_help。\n合成调用例：' + JSON.stringify(searchExample),
+    description: '检索与筛选已启用记忆。已知编号且只取这一条时用 memory_read，不要在这里按编号筛。' + partitionGuide + '分区与硬范围取交集。匹配词条用于相似查找和排序，低相关结果仅供参考。宿主提供已可见编号时，对应结果只返回编号。详见 memory_help。\n合成调用例：' + JSON.stringify(searchExample),
     parameters: searchParameters(types),
   },
   memory_read: {
-    description: '填当前库内编号，读取完整词条、系统信息和已有溯源索引，包括待启用记忆。关联编号保留为引用，不递归读取；宿主提供的已可见编号不影响本工具。详见 memory_help。\n合成调用例：' + JSON.stringify(readExample),
+    description: '已知当前库内编号、只取这一条时用本工具。即使这条已在上下文里，也再返回一份完整记忆，包括完整词条、系统信息和已有溯源索引。支持待启用记忆。关联编号保留为引用，不递归读取。详见 memory_help。\n合成调用例：' + JSON.stringify(readExample),
     parameters: shape('用编号指定要逐条读取的记忆。合成例：' + JSON.stringify(readExample), {'记忆编号': text('定位当前库内的一条记忆。填 mem: 加正整数。合成例："mem:1"。')}, ['记忆编号']),
   },
   memory_help: {
@@ -52,7 +52,7 @@ export const definitions = Object.freeze({
     parameters: shape('查看填写规则，无参数，填空对象。合成例：{}。', {}),
   },
   memory_bad_review: {
-    description: '对话里的 agent 在一次搜索把记忆放进上下文之后，为这一次检索里的指定记忆写差评。差评只用于这条记忆本身有缺陷，例如记录了用户并未说过的话，或把无关的记忆错误关联在一起。必须写简短原因，说明是哪一种缺陷。不要因为自己用错场景、检索不太准，或只是适用范围还能写得更清楚而差评；那种情况不是这条记忆的缺陷，需要时另建记忆说明要求。例如，把只适用于项目讨论的沟通偏好用到了闲聊，不要差评那条偏好记忆。世界变了不等于当初写错。若旧记忆已经过时，却仍写成现行事实并会误导检索，应写差评，原因注明内容已过时或仍写成现行。纠正时优先在同一轮差评旧条、新建现行记忆并关联两条，避免只写新条而让旧条继续误导。会话位置由宿主记录，不要填写。如果这一次检索里它已经被标成好评，这次调用把那条好评改成差评，不另留一好一差。差评是给 dreaming 的维护线索，不直接导致移区。dreaming 不调用本工具。成功时说明记下了哪条记忆的差评，以及是否改掉了同一次检索里的好评；失败时说明原因。\n' +
+    description: '对话里的 agent 在一次搜索把记忆放进上下文之后，为这一次检索里的指定记忆写差评。差评只用于这条记忆本身有缺陷，例如记录了用户并未说过的话，或把无关的记忆错误关联在一起。必须写简短原因，说明是哪一种缺陷。不要因为自己用错场景、检索不太准，或只是适用范围还能写得更清楚而差评；那种情况不是这条记忆的缺陷，需要时另建记忆说明要求。例如，把只适用于项目讨论的沟通偏好用到了闲聊，不要差评那条偏好记忆。世界变了不等于当初写错。若旧记忆已经过时，却仍写成现行事实并会误导检索，应写差评，原因注明内容已过时或仍写成现行。纠正时优先在同一轮差评旧条、新建现行记忆并关联两条，避免只写新条而让旧条继续误导。会话位置由宿主记录，不要填写。如果这一次检索里它已经被标为「未见问题」，这次调用把该标记改成差评，同一次检索只保留一个标记。差评是给 dreaming 的维护线索，不直接导致移区。dreaming 不调用本工具。成功时说明记下了哪条记忆的差评，以及是否将同一次检索里的「未见问题」改成差评；失败时说明原因。\n' +
       '合成调用例：{"记忆编号":"mem:21","原因":"记录称用户说过这句话，对照原文并没有说"}；错误关联：{"记忆编号":"mem:30","原因":"把 mem:8 标成相关沟通，两件事并无关系"}',
     parameters: {
       type: 'object',
@@ -65,7 +65,7 @@ export const definitions = Object.freeze({
     },
   },
   memory_mark_remaining_good: {
-    description: '对话里的 agent 把这一次检索里还没评价的记忆标为好评。不填理由，也不填编号。范围只限最近一次搜索放进上下文的那一批，不把库里其他没评价的记忆一起标好。已经差评的不改。好评表示这次使用中没有发现这些记忆本身有问题，不表示已证明有用，也不表示内容为真。拿不准或没有仔细看过的不要用本工具标好。允许暂时不评价，未评价不等于无用。自己用错场景或检索不太准，也不要因此去差评这些记忆。常驻注入不是一次搜索，不进入本工具。dreaming 不调用本工具。无参数。成功时列出这次标为好评的编号；这一批没有剩余未评价时，说明没有新标记。\n' +
+    description: '把最近一次搜索放进上下文的那一批里还没标过的记忆标为「未见问题」。已经差评的不改。「未见问题」表示这次使用中没有发现记忆本身有问题，不是表扬，不表示已证明有用，也不表示内容为真。不必为了标记去搜索或按编号读取。拿不准或没有仔细看过的不要标，一直不标也没问题。常驻注入和 memory_read 都不进入评价批次。dreaming 不调用本工具。无参数，不填理由或编号。成功时列出新标记的编号，没有新标记时返回「没有新标记。」\n' +
       '合成调用例：{}',
     parameters: {
       type: 'object',
@@ -88,7 +88,7 @@ export const help = [
   '编号、来源会话和内容精确值用列表。创建时间直接写区间列表，内容区间写为含“时间段”的对象。各段含下界、不含上界，多段任一命中即可。工作目录选“精确”或“包含子目录”，各填路径列表，后者包含目录自身。',
   matchingGuide,
   '硬范围不计分，只填范围时默认按写入时间从新到旧，同时间编号升序。返回条数填正整数，省略用库默认。',
-  '活跃是优先检索集合，可包含冲突、多个版本及未核验内容。历史保留有追溯价值的旧决策、过程及经历。根据检索目的选区。',
+  '活跃是优先检索集合，可包含冲突、多个版本及未核验内容。历史保留有追溯价值的旧决策、过程及经历。' + partitionGuide,
   '需要原文时可用宿主已启用且有权限的官方历史工具。无可用工具、位置或权限时，原文不可读，已保存记忆仍可使用。',
 ].join('\n')
 export const templates = Object.freeze({
@@ -110,7 +110,7 @@ export const templates = Object.freeze({
   feedback: '反馈 · 好评 {good} · 差评 {bad} · 好评率 {rate}% · 不代表正确率',
   noFeedback: '反馈 · 尚无评价',
   review: '评价 · {verdict} · {time}{reason}',
-  unrated: '记忆状态 · 未评价：{ids} · 限最近一次检索 · 允许暂不评价',
+  unrated: '记忆状态 · 本批未标：{ids} · 限最近一次检索 · 可不标',
   memory: '{id}{relevance}\n内容\n{content}\n{system}\n{feedback}\n溯源 · {source}{management}',
 })
 function render(name, data = {}) {
@@ -209,12 +209,12 @@ export function conversationReviews(memory, sessionId, now = () => Date.now()) {
       const reason = string(input['原因'], '原因').trim()
       check(latest?.ids.includes(id), '记忆编号须属于最近一次检索')
       const changed = memory.reviews.recordBad({...latest, id, reason, sessionId, ratedAt: now()})
-      return `已记录 ${id} 的差评 · ${changed ? '已将本次检索的好评改为差评' : '本次未改动好评'}`
+      return `已记录 ${id} 的差评 · ${changed ? '已将本次检索的未见问题改为差评' : '本次未改动「未见问题」标记'}`
     },
     memory_mark_remaining_good(input = {}) {
-      object(input, '批量好评参数', [])
+      object(input, '批量标记参数', [])
       const ids = latest?.ids.length ? memory.reviews.markGood({...latest, sessionId, ratedAt: now()}) : []
-      return ids.length ? '已标为好评：' + ids.join('、') : '没有新标记。'
+      return ids.length ? '已标未见问题：' + ids.join('、') : '没有新标记。'
     },
   }
 }

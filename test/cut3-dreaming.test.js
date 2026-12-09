@@ -183,7 +183,7 @@ test('R3-4 R3-5 R3-6 · 确认稿原样、批次有序、重复常驻保留、�
   assert.equal(await run(db, () => assert.fail('关联待补或追加不应单独触发')), false)
   // SHA-256 锁定 t290 常驻整理提示词。
   assert.equal(createHash('sha256').update(dreamingSystem).digest('hex'),
-    '70806f551bbf70e0466a27816fb7d72ece393995c59e846d7c3640c92811a382')
+    '7f520f0c73f912eed5dff4eb2e30bd594116df9791e12459ab2fd321da66bef2')
 })
 
 test('R3-2 R3-3 R3-12 · 批次快照保留晚到差评与新增，超时留待继续，输入和输出纳入 token 上限', async t => {
@@ -281,7 +281,7 @@ test('R3-7 R3-8 R3-9 R3-11 R3-12 · 共用及专属工具、原子拒绝、追�
   }, request => {
     const replies = request.messages.filter(item => item.role === 'tool').slice(-7).map(item => item.content[0].text)
     assert.match(replies[0], /记录：梦中新建/u)
-    assert.doesNotMatch(replies[0], /未评价/u)
+    assert.doesNotMatch(replies[0], /本批未标/u)
     assert.match(replies[1], /管理 · 待启用/u)
     assert.match(replies[2], /搜索范围/u)
     assert.match(replies[3], /未知工具/u)
