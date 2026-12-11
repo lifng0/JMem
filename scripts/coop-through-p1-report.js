@@ -3,9 +3,9 @@ import {formatStatusTime} from '../src/dsh-plugin.js'
 
 export const p1RunConfig = {
   modules: '/home/box/sources/dsh-smoke/node_modules',
-  ledger: 'execution-notes/coop-acceptance-budget-jme16-p1-d52.jsonl',
+  ledger: 'execution-notes/coop-acceptance-budget-jme16-p1-d53.jsonl',
   limitNanoCny: 5837702000,
-  out: 'execution-notes/coop-acceptance-jme16-p1-d52',
+  out: 'execution-notes/coop-acceptance-jme16-p1-d53',
 }
 
 export const p1Command = [

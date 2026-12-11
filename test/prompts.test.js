@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {promptReview} from '../scripts/prompt-review.js'
-import {agentTools, associationKeyGuide, definitions, help, keyValueDefinition, systemPrinciples, templates} from '../src/agent.js'
+import {agentTools, associationKeyGuide, definitions, dialogueAssociationGuide, help, keyValueDefinition, systemPrinciples, templates} from '../src/agent.js'
 import {associationSystem, associationTool} from '../src/association-prompt.js'
 const baseline = JSON.parse(readFileSync(new URL('./fixtures/t153-prompt-baseline.json', import.meta.url), 'utf8'))
 
@@ -37,7 +37,7 @@ test('创建顶层说明、内容 schema 与帮助共享拆分原则及保留键
   const reserved = lines.find(line => line.startsWith('保留键由系统'))
   assert.ok(writer && reserved)
   assert.equal(create.parameters.properties['内容'].description,
-    [writer, keyValueDefinition + '\n', associationKeyGuide, reserved + '填写键到值的对象。合成例：{"场景":"项目讨论"}。'].join('\n'))
+    [writer, keyValueDefinition + '\n', dialogueAssociationGuide, reserved + '填写键到值的对象。合成例：{"场景":"项目讨论"}。'].join('\n'))
   assert.ok(create.description.includes(writer) && create.description.includes(reserved))
   for (const phrase of [
     '经历、印象、推测和分歧', '开放词条', '推荐词仅供参考', '比较词条的键和值',
@@ -92,7 +92,27 @@ test('所有写入词条的提示入口复用同一键值定义', () => {
     assert.ok(prompt.includes(keyValueDefinition))
   }
   for (const guide of [writer, format]) assert.ok(help.includes(guide + '\n' + keyValueDefinition))
-  assert.equal(help.split(associationKeyGuide).length - 1, 1)
+  for (const prompt of [systemPrinciples, help, create.description, create.parameters.properties['内容'].description]) {
+    assert.equal(prompt.split(dialogueAssociationGuide).length - 1, 1)
+    assert.ok(!prompt.includes(associationKeyGuide))
+  }
+  for (const prompt of [associationSystem, associationTool.description]) {
+    assert.equal(prompt.split(associationKeyGuide).length - 1, 1)
+  }
+})
+
+test('dreaming 和对话的创建工具各用对应的关联指引', () => {
+  const dialogue = agentTools().find(tool => tool.name === 'memory_create')
+  const dreaming = agentTools({}, {dreamingCreate() {}}).find(tool => tool.name === 'memory_create')
+  for (const [tool, expected, excluded] of [
+    [dialogue, dialogueAssociationGuide, associationKeyGuide],
+    [dreaming, associationKeyGuide, dialogueAssociationGuide],
+  ]) {
+    for (const description of [tool.description, tool.parameters.properties['内容'].description]) {
+      assert.ok(description.includes(expected))
+      assert.ok(!description.includes(excluded))
+    }
+  }
 })
 
 test('工具说明、系统原则和模板遵循审阅基线', () => {

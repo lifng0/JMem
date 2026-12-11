@@ -18,6 +18,12 @@ mem:1 上「同次对话提到的出差：mem:2」
 不要写成：
 相关记忆：mem:2`
 
+export const dialogueAssociationGuide = `对话里创建记忆时，只负责把这条记忆本身写好。记忆之间的关联由压缩或闲置时的关联整理来补。你可以在这条新记忆里写上指向一条已知记忆的关联，但不是必须的，也不要求两边都写。
+
+如果写关联，键要写出这两条记忆之间是什么关系。尽量不要用「相关记忆」「相关」「关联」这种只表示有联系、看不出是什么联系的键。只引用已经看到的、工具已经返回的记忆编号。同一次回复里一起新建、还没有拿到编号的那条，不要预先填一个编号。
+
+不要为了给另一条记忆补上反向关联，再新建一条内容重复的记忆。对话里不能往已有记忆上追加词条。`
+
 export const systemPrinciples = `遇到可能涉及过往偏好、约定或经验的任务，先检查相关记忆。当前上下文没有出现的内容仍可能已记过。使用记忆时，以当前上下文里的用户原话为准。宽松、忠实地记录可能有助于以后沟通或做事的信息，包括经历、印象和推测，并保留其表达性质。推荐词仅供参考，按实际含义选键。
 
 已经拿到的记忆如果带有指向其他记忆的关联，并且从键名能看出那条记忆可能补上当前问题，就用 memory_read 按这个编号读取。已知编号、只取这一条时用 memory_read，不要为了取这一条再搜索。按编号读取不看分区，被指向的记忆在历史区也能读到全文。不要把眼前所有关联都追一遍，只追和当前问题有关的。
@@ -26,13 +32,12 @@ export const systemPrinciples = `遇到可能涉及过往偏好、约定或经�
 当前问题是这周还有没有出差。
 已搜到 mem:1，其中有「同次对话提到的出差：mem:2」。
 应 memory_read mem:2，看看出差日期，不要因为 mem:1 本身是忌口就停住。
-` + '\n' + keyValueDefinition + '\n\n' + associationKeyGuide
+` + '\n' + keyValueDefinition + '\n\n' + dialogueAssociationGuide
 const types = '普通语义直接写文本。日期 time:2026-11-21，时刻 time:2026-11-21T15:05:00+08:00（必须带时区），绝对路径 path:F:/Synthetic/tests（用 / 分隔），编号 mem:1。多值使用列表。'
 const reserved = '保留键由系统自动生成或维护，无需自行填写。为避免混淆，内容区不能重复定义以下系统键：' +
   Object.keys(fields).join('、') +
   '。创建时间是记忆的写入时间，事件发生时间请另写在内容区。好评率由宿主按评价事件统计展示，不代表正确率，创建时不要填。'
 const writerDefinition = '宽松、忠实地记录可能有用的信息，保留经历、印象、推测和分歧。用多个有意义的开放词条表达一个完整记忆，推荐词仅供参考。检索会比较词条的键和值。将有依据的场景、环境、适用条件和具体信息分别表达，便于未来匹配并判断是否适用。保留条件与结论的对应关系，让整条记忆可独立理解。不要拆散不可分割的语义、硬凑字段或补写未知信息。' + '\n' + keyValueDefinition
-const writer = writerDefinition + '\n\n' + associationKeyGuide
 const createValueFormat = '普通文本直接写。特殊格式仅用于整个值，每个值只用一种格式。不要在普通句子中嵌入特殊格式，也不要在特殊值后附注。日期用 time:2026-11-21，具体时刻用 time:2026-11-21T15:05:00+08:00（必须带时区）。绝对路径用 path:F:/Github/JMem，以 / 分隔。记忆编号用 mem:1 这样的正整数编号。多值使用列表，每个成员分别遵守这些规则。'
 const createFormat = '键名用表达含义的普通文本，不写 time:、path:、mem: 等特殊格式。' + createValueFormat +
   '系统不会从普通文本中自动提取自然时间。需要专用匹配时，才将事件与已知的时间或路径分别写成有意义、关联明确的词条。保留条件与结论的对应关系，不拆散不可分割的语义，不补写未知信息。' + '\n' + keyValueDefinition
@@ -49,15 +54,24 @@ const text = description => ({type: 'string', description})
 const value = {description: types, anyOf: [{type: 'string'}, {type: 'array', minItems: 1, items: {type: 'string'}}]}
 const shape = (description, properties, required = []) =>
   ({type: 'object', description, properties, required, additionalProperties: false})
-export const definitions = Object.freeze({
-  memory_create: {
-    description: '立即持久保存一条待启用记忆。填内容词条，成功返回稳定编号、启用状态和向量准备状态。可按编号读取，待启用期间不参加普通搜索。' + writer + '\n' +
+function createDefinition(introduction, associationGuide) {
+  const writer = writerDefinition + '\n\n' + associationGuide
+  return {
+    description: introduction + writer + '\n' +
       createFormat + '\n' + formatExample + '\n' + reserved + '详见 memory_help。\n' + createExample,
     parameters: shape('把完整词条放在内容对象。合成例：{"内容":{"场景":"项目讨论"}}。', {'内容': {
       type: 'object', minProperties: 1, description: writer + '\n' + reserved + '填写键到值的对象。合成例：{"场景":"项目讨论"}。',
       additionalProperties: {...value, description: createValueFormat + ' 合成例：["项目讨论","复盘"]。'},
     }}, ['内容']),
-  },
+  }
+}
+const dreamingCreateDefinition = createDefinition(
+  '立即持久保存并启用一条记忆，默认在活跃区、普通呈现。填内容词条，成功返回稳定编号、启用状态和向量准备状态。',
+  associationKeyGuide)
+export const definitions = Object.freeze({
+  memory_create: createDefinition(
+    '立即持久保存一条待启用记忆。填内容词条，成功返回稳定编号、启用状态和向量准备状态。可按编号读取，待启用期间不参加普通搜索。',
+    dialogueAssociationGuide),
   memory_search: {
     description: '检索与筛选已启用记忆。已知编号且只取这一条时用 memory_read，不要在这里按编号筛。' + partitionGuide + '分区与硬范围取交集。匹配词条用于相似查找和排序，低相关结果仅供参考。宿主提供已可见编号时，对应结果只返回编号。详见 memory_help。\n合成调用例：' + JSON.stringify(searchExample),
     parameters: searchParameters(types),
@@ -267,10 +281,7 @@ export function agentTools(memory, {creationContext, visibleIds, sessionId = 'lo
     },
   }
   return Object.entries(definitions).filter(([name]) => handlers[name]).map(([name, definition]) => ({
-    name, ...structuredClone(definition),
-    ...(dreamingCreate && name === 'memory_create' && {description: definition.description.replace(
-      '立即持久保存一条待启用记忆。填内容词条，成功返回稳定编号、启用状态和向量准备状态。可按编号读取，待启用期间不参加普通搜索。',
-      '立即持久保存并启用一条记忆，默认在活跃区、普通呈现。填内容词条，成功返回稳定编号、启用状态和向量准备状态。')}),
+    name, ...structuredClone(dreamingCreate && name === 'memory_create' ? dreamingCreateDefinition : definition),
     async run(input) {
       try {
         signal?.throwIfAborted()
