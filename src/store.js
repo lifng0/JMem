@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
-import {check, string, content, metadata, parser, defaults, errors, values, contentKey} from './validation.js'
+import {check, string, content, metadata, parser, defaults, errors, values, contentKey, normalizeContentValue} from './validation.js'
 import {query, passes, rank, idOrder} from './query.js'
 import {normalize} from './embedding.js'
 
@@ -629,8 +629,10 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       signal.throwIfAborted()
       contentKey(key, '键')
       check(!/^(?:time|path|mem):/u.test(key), '键')
-      const nextValues = values(value, parse, '值').map(item => item.raw)
-      const beforeValues = action === '修改' ? values(original, parse, '原值').map(item => item.raw) : nextValues
+      const normalized = normalizeContentValue(value, parse, '值')
+      const nextValues = [normalized].flat()
+      const beforeValues = action === '修改'
+        ? [normalizeContentValue(original, parse, '原值')].flat() : nextValues
       const change = transaction(() => {
         requireRound(round)
         assertModel()
@@ -640,7 +642,7 @@ export function openMemory({directory, agentId, embedding, config: options}) {
         const usage = residentIds.length ? measure(residentIds) : 0
         const reason = action === '追加' ? '补充词条' : '修正记录或关联'
         if (action === '追加') {
-          appendEntries(row, {[key]: value})
+          appendEntries(row, {[key]: normalized})
         } else {
           const remaining = before === null ? [] : [before].flat()
           let first = remaining.length

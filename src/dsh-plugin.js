@@ -4,7 +4,7 @@ import {conversationReviews, definitions, help, renderError, renderMemory, rende
   renderUnrated, residentSnapshot, systemPrinciples, templates, withFeedback} from './agent.js'
 import {dashScope} from './embedding.js'
 import {internal, openMemory} from './store.js'
-import {contentKey, object} from './validation.js'
+import {contentKey, normalizeContentValue, object, parser} from './validation.js'
 import {associationSystem, associationTool} from './association-prompt.js'
 import {collectDreamingTurn, dreamingDefaults, runDreamingRound} from './dreaming.js'
 export {residentHeading, residentTemplate} from './agent.js'
@@ -129,12 +129,12 @@ async function bounded(work, signal) {
 const memoryId = /^mem:[1-9][0-9]*(?![\s\S])/u
 const userText = text => ({role: 'user', content: [{type: 'text', text}]})
 
-function validateAppend(call, known, eligible) {
+function validateAppend(call, known, eligible, parse) {
   if (call.name !== associationTool.name) throw Error('unknown association tool')
   const input = object(JSON.parse(call.args), '维护词条', ['记忆编号', '操作', '键', '值'])
   const {'记忆编号': id, '操作': operation, '键': key, '值': value} = input
   contentKey(key, '键')
-  const targets = [value].flat()
+  const targets = [normalizeContentValue(value, parse, '值')].flat()
   if (operation !== '追加' || !known.has(id) || !eligible(id) || /^(?:time|path|mem):/u.test(key) ||
       !targets.length || !targets.every(target => typeof target === 'string' && memoryId.test(target) &&
         target !== id && known.has(target) && eligible(target))) throw Error('invalid association append')
@@ -172,6 +172,8 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch, fixture
   }
   const {waitMs = 4000, idleMs = 300000, residentBudget = 1000, associationMaxTokens = 400} = config
   const dreaming = {...dreamingDefaults, ...config.dreaming}
+  const zone = config.zone ?? 'Asia/Shanghai'
+  const parse = parser(zone)
   for (const value of [waitMs, idleMs, residentBudget, associationMaxTokens,
     dreaming.idleMs, dreaming.maxMs, dreaming.maxTokens, dreaming.batchSize, dreaming.recentMs, dreaming.minBad]) {
     if (!Number.isSafeInteger(value) || value <= 0) throw Error('JMem requires positive integer limits')
@@ -290,7 +292,7 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch, fixture
       const calls = []
       let incomplete = false
       for (const call of proposed) {
-        try { calls.push(validateAppend(call, known, eligible)) }
+        try { calls.push(validateAppend(call, known, eligible, parse)) }
         catch { incomplete = true }
       }
       return {calls, incomplete}
@@ -300,7 +302,7 @@ function bindPlugin(ctx, config, embedding, fixtureReady, fixtureSearch, fixture
   ctx.on('agent/created', async ({agent}) => {
     const namespace = config.namespace(agent)
     if (typeof namespace !== 'string' || !namespace.trim() || open.has(namespace)) throw Error('JMem agent namespace is missing or already in use')
-    const db = openMemory({directory: config.directory, agentId: namespace, embedding, config: {zone: config.zone ?? 'Asia/Shanghai'}})
+    const db = openMemory({directory: config.directory, agentId: namespace, embedding, config: {zone}})
     const life = new AbortController()
     const reviews = conversationReviews(db, agent.session.id, now)
     const state = {db, agent, life, namespace, text: '', timer: null, firstStep: true, prefixes: new Map()}

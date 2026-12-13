@@ -38,7 +38,7 @@ const reserved = '保留键由系统自动生成或维护，无需自行填写�
   Object.keys(fields).join('、') +
   '。创建时间是记忆的写入时间，事件发生时间请另写在内容区。好评率由宿主按评价事件统计展示，不代表正确率，创建时不要填。'
 const writerDefinition = '宽松、忠实地记录可能有用的信息，保留经历、印象、推测和分歧。用多个有意义的开放词条表达一个完整记忆，推荐词仅供参考。检索会比较词条的键和值。将有依据的场景、环境、适用条件和具体信息分别表达，便于未来匹配并判断是否适用。保留条件与结论的对应关系，让整条记忆可独立理解。不要拆散不可分割的语义、硬凑字段或补写未知信息。' + '\n' + keyValueDefinition
-const createValueFormat = '普通文本直接写。特殊格式仅用于整个值，每个值只用一种格式。不要在普通句子中嵌入特殊格式，也不要在特殊值后附注。日期用 time:2026-11-21，具体时刻用 time:2026-11-21T15:05:00+08:00（必须带时区）。绝对路径用 path:F:/Github/JMem，以 / 分隔。记忆编号用 mem:1 这样的正整数编号。多值使用列表，每个成员分别遵守这些规则。'
+export const createValueFormat = '普通文本直接写。特殊格式仅用于整个值，每个值只用一种格式。一个值只放一个记忆编号。多个编号写成列表，例如 ["mem:1", "mem:39"]。普通句子里夹着 time:、path:、mem:，或者在特殊值后面附上说明，可以保存，但整段按普通文本保存。检索时不能按时间、路径或记忆编号的格式计算相似度。日期用 time:2026-11-21，具体时刻用 time:2026-11-21T15:05:00+08:00（必须带时区）。绝对路径用 path:F:/Github/JMem，以 / 分隔。记忆编号用 mem:1 这样的正整数编号。多值使用列表，每个成员分别遵守这些规则。'
 const createFormat = '键名用表达含义的普通文本，不写 time:、path:、mem: 等特殊格式。' + createValueFormat +
   '系统不会从普通文本中自动提取自然时间。需要专用匹配时，才将事件与已知的时间或路径分别写成有意义、关联明确的词条。保留条件与结论的对应关系，不拆散不可分割的语义，不补写未知信息。' + '\n' + keyValueDefinition
 const formatExample = '格式示例（仅用于说明，未真实写入）。原话：“11月21日修改了 F:/Github/JMem 的代码。”（已知年份2026年）\n' +
@@ -210,7 +210,7 @@ export function renderMemory(memory, detail = false, heading = true) {
 export function renderError(error) {
   const code = error instanceof InputError ? 'INVALID'
     : error instanceof StoreError && Object.hasOwn(errors, error.code) ? error.code : 'STORAGE'
-  return render('error', {message: errors[code], location: code === 'INVALID'
+  return render('error', {message: code === 'INVALID' ? error.message : errors[code], location: code === 'INVALID'
     ? render('location', {location: error.location}) : ''})
 }
 export function withFeedback(memory, row, mode) {

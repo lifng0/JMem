@@ -370,3 +370,34 @@ test('R3-2 R3-4 R3-7 · 差评阈值可配，维护创建的向量失败沿用�
   db.maintenance.relationVectorsReady('mem:2')
   assert.equal(await run(db, () => assert.fail('vector repair is not dreaming input')), false)
 })
+
+test('第 33 节 · 维护工具归一化追加、修改新旧值和删除值，保留说明原文', async t => {
+  const db = fixture(t).open()
+  const id = await active(db, {'引用': 'mem:1、mem:39', '说明': 'mem:1、mem:39 相关'})
+  bad(db, id, 'section-33')
+  const maintain = (action, key, value, original) => call('memory_maintain_entries', {
+    '记忆编号': id, '操作': action, '键': key, '值': value, ...(original && {'原值': original}),
+  })
+  await run(db, scripted([
+    () => turn(
+      maintain('修改', '引用', ['mem:4、mem:5'], 'mem:1、mem:39'),
+      maintain('追加', '引用', 'mem:6; mem:7'),
+      maintain('删除', '引用', 'mem:4、mem:5'),
+      maintain('修改', '说明', 'time:2023-05-18（约三周前）', 'mem:1、mem:39 相关'),
+      maintain('追加', '引用', 'mem:6、mem:01'),
+    ),
+    request => {
+      const replies = request.messages.filter(message => message.role === 'tool')
+        .map(message => JSON.parse(message.content[0].text))
+      assert.deepEqual(replies[0].before, ['mem:1', 'mem:39'])
+      assert.deepEqual(replies[0].after, ['mem:4', 'mem:5'])
+      assert.deepEqual(replies[1].after, ['mem:4', 'mem:5', 'mem:6', 'mem:7'])
+      assert.deepEqual(replies[2].after, ['mem:6', 'mem:7'])
+      assert.equal(replies[3].after, 'time:2023-05-18（约三周前）')
+      assert.equal(replies[4].ok, false)
+      assert.match(replies[4].reason, /mem:01.*不合法.*未保存.*mem:1/u)
+      return stop
+    },
+  ]))
+  assert.deepEqual(db.read(id).content, {'引用': ['mem:6', 'mem:7'], '说明': 'time:2023-05-18（约三周前）'})
+})

@@ -6,6 +6,7 @@ import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fixture, handEmbedding} from './fixtures.js'
 import {internal} from '../src/store.js'
+import {agentTools} from '../src/agent.js'
 import {fakeEmbedding, dashScope} from '../src/index.js'
 
 test('跨连接并发编号、跨 agent 隔离、重启保存向量与来源', async t => {
@@ -185,4 +186,72 @@ test('创建提交后遇整库重算，仍交回已持久化的编号', async t 
   assert.equal(row.id, 'mem:1')
   assert.equal(row.ready, true)
   assert.ok(replacement[internal].snapshot().entries.every(entry => JSON.parse(entry.vector).length === 5))
+})
+
+test('第 33 节 · 创建归一化及重开后的文本、编号、时间和路径检索', async t => {
+  const mixed = {
+    '关联说明': 'mem:1、mem:39 相关',
+    '时间说明': 'time:2023-05-18（约三周前）',
+    '旅行记录': '在time:2023-05-18去了南京',
+    '混合格式': 'mem:1、time:2023-05-18',
+  }
+  const path = 'path:F:/a、path:F:/b'
+  const vectors = Object.fromEntries(Object.values(mixed).map(raw => [raw, [1, 0, 0]]))
+  const {open} = fixture(t, {embedding: fakeEmbedding({dimensions: 3, vectors})})
+  const db = open()
+  const tools = agentTools(db)
+  const create = tools.find(tool => tool.name === 'memory_create')
+  const read = tools.find(tool => tool.name === 'memory_read')
+  const result = await create.run({'内容': {
+    '编号': 'mem:1、mem:39', '列表': ['mem:2，mem:3; mem:4 mem:5', '合成'],
+    '时间': 'time:2023-05-07、time:2023-04-29', '路径': path, ...mixed,
+  }})
+  const id = result.match(/mem:\d+/u)[0]
+  const expected = {
+    '编号': ['mem:1', 'mem:39'], '列表': ['mem:2', 'mem:3', 'mem:4', 'mem:5', '合成'],
+    '时间': ['time:2023-05-07', 'time:2023-04-29'], '路径': path, ...mixed,
+  }
+  assert.deepEqual(db.read(id).content, expected)
+  for (const raw of Object.values(mixed)) assert.ok((await read.run({'记忆编号': id})).includes(raw))
+  db[internal].activate(id)
+  db.close()
+
+  const reopened = open()
+  assert.deepEqual(reopened.read(id).content, expected)
+  for (const [key, raw, type] of [
+    ['编号', 'mem:39', 'mem'], ['列表', 'mem:4', 'mem'],
+    ['时间', 'time:2023-05-07', 'time'], ['路径', path, 'path'],
+    ...Object.entries(mixed).map(([key, raw]) => [key, raw, 'text']),
+  ]) {
+    const spec = {'分区': '活跃', '搜索范围': {[key]: [raw]}, '匹配词条': {[key]: {'值': raw}}}
+    const result = await reopened.search(spec)
+    assert.equal(result.results[0].id, id)
+    assert.ok(result.results[0].score > 0.999, raw)
+    const entry = reopened[internal].snapshot().entries.find(entry => entry.key === key && entry.raw === raw)
+    assert.equal(entry.type, type)
+    assert.equal(Boolean(entry.vector), type === 'text')
+  }
+  for (const [key, raw] of [['关联说明', 'mem:39'], ['时间说明', 'time:2023-05-18'], ['混合格式', 'mem:1']]) {
+    const result = await reopened.search({'分区': '活跃', '搜索范围': {[key]: [raw]}})
+    assert.deepEqual(result.results, [])
+  }
+})
+
+test('第 33 节 · 创建拒绝写坏的编号和时间并给出改法', async t => {
+  const db = fixture(t).open()
+  const create = agentTools(db).find(tool => tool.name === 'memory_create')
+  const before = db[internal].snapshot()
+  for (const [value, invalid, hint] of [
+    ['mem:01', 'mem:01', '正整数编号'], ['mem:0', 'mem:0', '正整数编号'],
+    ['mem:', 'mem:', '正整数编号'], ['mem:abc', 'mem:abc', '正整数编号'],
+    ['mem:1、mem:01', 'mem:01', '正整数编号'],
+    ['time:2023-13-40', 'time:2023-13-40', '有效日期'],
+    ['time:2023-05-18、time:2023-02-30', 'time:2023-02-30', '有效日期'],
+  ]) {
+    const result = await create.run({'内容': {'记录': value}})
+    for (const phrase of [invalid, hint, '不合法', '未保存', '内容[0].值[0]']) {
+      assert.ok(result.includes(phrase), result)
+    }
+  }
+  assert.deepEqual(db[internal].snapshot(), before)
 })

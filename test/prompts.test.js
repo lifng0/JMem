@@ -58,8 +58,7 @@ test('创建格式指引与帮助一致，短示例紧跟指引且不进入参�
   assert.ok(format)
   for (const phrase of [
     '表达含义的普通文本', '不写 time:、path:、mem:', '普通文本直接写',
-    '仅用于整个值', '每个值只用一种格式', '不要在普通句子中嵌入特殊格式',
-    '不要在特殊值后附注', 'time:2026-11-21', 'time:2026-11-21T15:05:00+08:00（必须带时区）',
+    '仅用于整个值', '每个值只用一种格式', 'time:2026-11-21', 'time:2026-11-21T15:05:00+08:00（必须带时区）',
     '绝对路径用 path:F:/Github/JMem，以 / 分隔', 'mem:1 这样的正整数编号',
     '每个成员分别遵守', '不会从普通文本中自动提取自然时间', '需要专用匹配时',
     '有意义、关联明确', '保留条件与结论的对应关系', '不拆散不可分割的语义', '不补写未知信息',
@@ -81,6 +80,19 @@ test('创建格式指引与帮助一致，短示例紧跟指引且不进入参�
   assert.ok(format.includes(value.description.slice(0, -sample.length)))
   const {description, ...shape} = value
   assert.deepEqual(shape, {anyOf: baseline.preservedTools.memory_create.parameters.properties['内容'].additionalProperties.anyOf})
+})
+
+test('创建、帮助及维护共用第 33 节值格式指引', () => {
+  const guide = '一个值只放一个记忆编号。多个编号写成列表，例如 ["mem:1", "mem:39"]。普通句子里夹着 time:、path:、mem:，或者在特殊值后面附上说明，可以保存，但整段按普通文本保存。检索时不能按时间、路径或记忆编号的格式计算相似度。'
+  const dreaming = agentTools({}, {dreamingCreate() {}}).find(tool => tool.name === 'memory_create')
+  for (const description of [
+    definitions.memory_create.description, dreaming.description, help,
+    definitions.memory_create.parameters.properties['内容'].additionalProperties.description,
+    associationTool.description, associationTool.parameters.properties['值'].description,
+  ]) {
+    assert.ok(description.includes(guide))
+    assert.doesNotMatch(description, /不要在普通句子中嵌入特殊格式|不要在特殊值后附注|自动纠正/u)
+  }
 })
 
 test('所有写入词条的提示入口复用同一键值定义', () => {

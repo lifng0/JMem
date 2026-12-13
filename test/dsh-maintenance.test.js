@@ -171,7 +171,7 @@ async function associationFixture(t, stream, {beforeMaintenance, ...timing} = {}
 test('压缩前文、已确认提示、最多十二项候选依次给模型，工具追加支持新旧记忆', async t => {
   const f = await associationFixture(t, () => toolChunks([
     appendInput('mem:17', '旧约定', 'mem:1'),
-    appendInput('mem:1', '原有关联', ['mem:17', 'mem:17', 'mem:18']),
+    appendInput('mem:1', '原有关联', ['mem:17、mem:17', 'mem:18']),
     appendInput('mem:1', '原有关联', 'mem:17'),
     appendInput('mem:18', '相邻记录', 'mem:17'),
     appendInput('mem:16', '只在前文出现的旧项', 'mem:17'),

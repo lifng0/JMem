@@ -17,8 +17,8 @@ export const errors = Object.freeze({
   STORAGE: '记忆库操作失败，请联系维护端核对保存状态。',
 })
 export class InputError extends Error {
-  constructor(location) {
-    super(errors.INVALID)
+  constructor(location, message = errors.INVALID) {
+    super(message)
     this.location = location
   }
 }
@@ -38,8 +38,24 @@ export function contentKey(key, location) {
   string(key, location)
   check(!reserved.has(key), location)
 }
-const instant = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/
-const datePattern = /^\d{4}-\d\d-\d\d(?![\s\S])/
+const dateSource = String.raw`\d{4}-\d\d-\d\d`
+const instantSource = String.raw`(${dateSource})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)`
+const instant = new RegExp(`^${instantSource}(?![\\s\\S])`)
+const datePattern = new RegExp(`^${dateSource}(?![\\s\\S])`)
+const joinedSeparator = /[、,，;； \u3000]+(?=(?:mem|time|path):)/u
+// A prose suffix can follow a separator, start with brackets, or begin with a
+// non-ASCII letter immediately after the value. Keep malformed numeric tails invalid.
+const annotation = String.raw`(?:[、,，;；：。—\s]+(?:[-:]\s*)?\p{L}|[、,，;；：\s]*[（(【\[]|(?![A-Za-z])\p{L})`
+const annotatedValue = new RegExp(
+  `^(?:mem:[0-9]+|time:(?:${instantSource}|${dateSource}))${annotation}`, 'u')
+const formatErrors = {
+  mem: '记忆编号格式不合法，未保存。请写成 mem:1 这样的正整数编号，不加前导零，最大为 mem:9223372036854775807。',
+  time: '时间格式或日期不合法，未保存。请写成有效日期 time:2023-05-18，或带时区的时刻 time:2023-05-18T15:05:00+08:00。',
+}
+function invalidFormat(type, raw, location, forWrite) {
+  if (!forWrite) throw new InputError(location)
+  throw new InputError(location, `${JSON.stringify(raw)}：${formatErrors[type]}`)
+}
 function midnight(date, format) {
   // Locate the first millisecond of the local calendar date, including DST days.
   let lo = Date.parse(date) - 2 * 86400000
@@ -55,10 +71,11 @@ function midnight(date, format) {
 }
 export function parser(zone) {
   const format = new Intl.DateTimeFormat('sv-SE', {timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit'})
-  return (raw, location) => {
-    string(raw, location)
+  function parseMember(raw, location, forWrite) {
     if (raw.startsWith('mem:')) {
-      check(/^mem:[1-9]\d*(?![\s\S])/.test(raw) && BigInt(raw.slice(4)) <= 9223372036854775807n, location)
+      if (!/^mem:[1-9]\d{0,18}(?![\s\S])/.test(raw) || BigInt(raw.slice(4)) > 9223372036854775807n) {
+        invalidFormat('mem', raw, location, forWrite)
+      }
       return {type: 'mem', raw}
     }
     if (raw.startsWith('path:')) {
@@ -71,16 +88,32 @@ export function parser(zone) {
       const value = raw.slice(5)
       const day = datePattern.test(value)
       const date = day ? value : instant.exec(value)?.[1]
-      check(date && date >= '0002-01-01' && date < '9999-12-31' &&
-        new Date(Date.parse(date)).toJSON()?.slice(0, 10) === date, location)
+      if (!date || date < '0002-01-01' || date >= '9999-12-31' ||
+        new Date(Date.parse(date)).toJSON()?.slice(0, 10) !== date) invalidFormat('time', raw, location, forWrite)
       if (!day) return {type: 'time', raw, start: Date.parse(value), end: Date.parse(value), day}
       const start = midnight(date, format)
       const end = midnight(new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10), format)
-      check(start < end, location)
+      if (start >= end) invalidFormat('time', raw, location, forWrite)
       return {type: 'time', raw, start, end, day}
     }
     check(!/^(?:date|text):/.test(raw), location)
     return {type: 'text', raw}
+  }
+  return (raw, location, {forWrite = false} = {}) => {
+    string(raw, location)
+    // Classify from the original string on every read, including hard filters and index reads.
+    if (/^(?:mem|time):/u.test(raw)) {
+      const members = raw.split(joinedSeparator)
+      if (members.some(member => annotatedValue.test(member))) return {type: 'text', raw}
+      if (members.length > 1) {
+        const parsed = members.map(member => parseMember(member, location, forWrite))
+        if (forWrite && parsed.every(member => member.type === parsed[0].type)) {
+          return {type: 'text', raw, members}
+        }
+        return {type: 'text', raw}
+      }
+    }
+    return parseMember(raw, location, forWrite)
   }
 }
 export function metadata(input, parse) {
@@ -105,13 +138,17 @@ export function values(value, parse, location) {
   check(list.length > 0, location)
   return Array.from(list, (item, i) => parse(item, location + '[' + i + ']'))
 }
+export function normalizeContentValue(value, parse, location) {
+  const normalized = values(value, (raw, at) =>
+    parse(raw, at, {forWrite: true}).members ?? [raw], location).flat()
+  return Array.isArray(value) || normalized.length > 1 ? normalized : normalized[0]
+}
 export function content(input, parse) {
   object(input, '内容')
   check(Object.keys(input).length > 0, '内容')
-  for (const [i, [key, value]] of Object.entries(input).entries()) {
+  return Object.fromEntries(Object.entries(input).map(([key, value], i) => {
     const location = '内容[' + i + ']'
     contentKey(key, location + '.键')
-    values(value, parse, location + '.值')
-  }
-  return JSON.parse(JSON.stringify(input))
+    return [key, normalizeContentValue(value, parse, location + '.值')]
+  }))
 }
