@@ -140,7 +140,7 @@ function matches(row, condition, operand, parse) {
   return members.filter(({value}) => value.type === operand.type &&
     (value.type !== 'text' || value.vector))
 }
-export function rank(rows, fuzzy, parse, config, trace) {
+export function rank(rows, fuzzy, parse, config, trace, feedback) {
   const ids = new Set()
   for (const condition of fuzzy) {
     for (const operand of condition.operands) {
@@ -158,7 +158,7 @@ export function rank(rows, fuzzy, parse, config, trace) {
         threshold: config.thresholds[operand.type], compared, selected})
     }
   }
-  function rerank(candidates, details) {
+  function rerank(candidates) {
     const maxWeight = fuzzy.reduce((max, condition) => Math.max(max, condition.weight), 0)
     const weights = fuzzy.map(c => c.weight / maxWeight)
     const total = weights.reduce((a, b) => a + b, 0)
@@ -178,15 +178,23 @@ export function rank(rows, fuzzy, parse, config, trace) {
           score: operands.reduce((sum, term) => sum + term.score, 0) / operands.length}
       })
       const score = terms.reduce((sum, term) => sum + term.score * term.weight, 0)
-      details?.push({id: row.id, score, terms})
-      return {row, id: row.id, score}
-    }).sort((a, b) => b.score - a.score || idOrder(a, b))
+      const {feedbackGood, feedbackBad} = feedback(row)
+      const count = feedbackGood + feedbackBad
+      const feedbackScore = count === 0 ? 0.5 :
+        (feedbackGood + config.feedbackPrior * 0.5) / (count + config.feedbackPrior)
+      const rankScore = score + config.feedbackBeta * (feedbackScore - 0.5)
+      const detail = {id: row.id, score, feedbackGood, feedbackBad, feedbackScore, rankScore}
+      if (trace && ids.has(row.id)) trace.scores.push({...detail, terms})
+      return {row, ...detail}
+    }).sort((a, b) => b.rankScore - a.rankScore || b.score - a.score || idOrder(a, b))
   }
   if (trace) {
     trace.union = [...ids]
-    trace.fullRanking = rerank(rows).map(({id, score}) => ({id, score}))
+    const ranked = rerank(rows)
+    trace.fullRanking = ranked.map(({row, ...detail}) => detail)
+    return ranked.filter(({id}) => ids.has(id))
   }
-  return rerank(rows.filter(row => ids.has(row.id)), trace?.scores)
+  return rerank(rows.filter(row => ids.has(row.id)))
 }
 export function idOrder(a, b) {
   if (a.id.length !== b.id.length) return a.id.length - b.id.length

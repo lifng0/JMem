@@ -8,6 +8,7 @@ export const defaults = Object.freeze({
   lambda: 0.7, minimum: 5, thresholds: Object.freeze({text: 0, time: 0, path: 0, mem: 0}),
   tau: 7 * 86400000, zone: 'Asia/Shanghai', limit: 5, maxLimit: 20, low: 0.3,
   rangeOrder: 'newest',
+  feedbackPrior: 4, feedbackBeta: 0.04, feedbackRecentMs: 7 * 86_400_000,
 })
 export const errors = Object.freeze({
   INVALID: '参数无效，请检查所标位置及工具说明。',

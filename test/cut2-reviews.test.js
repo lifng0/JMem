@@ -237,3 +237,142 @@ test('D49：最近维护时间随实际修改和已处理刷新', async t => {
   const createdInDreaming = await db.dreaming.create({约定: '维护中新建'}, round, signal)
   assert.equal(createdInDreaming.last_maintained_at, createdInDreaming.created_at)
 })
+
+const day = 86_400_000
+const now = Date.parse('2026-12-06T06:00:00Z')
+const fuzzy = {分区: '活跃', 匹配词条: {约定: {值: '查询'}}}
+const resultIds = response => response.results.map(row => row.id)
+
+async function feedbackFixture(t, similarities, config = {}) {
+  let clock = now - 40 * day
+  t.mock.method(Date, 'now', () => clock)
+  const vectors = {查询: [1, 0, 0], 约定: [1, 0, 0]}
+  similarities.forEach((x, i) => { vectors['条目' + i] = [x, Math.sqrt(1 - x * x), 0] })
+  const {open} = fixture(t, {embedding: fakeEmbedding({dimensions: 3, vectors}), config})
+  const db = open()
+  const ids = []
+  for (const i of similarities.keys()) {
+    clock++
+    const {id} = await db.create({约定: '条目' + i})
+    db[internal].activate(id)
+    ids.push(id)
+  }
+  clock = now
+  let sequence = 0
+  function rate(id, verdict, count, ratedAt = now - day) {
+    for (let i = 0; i < count; i++) {
+      const event = {retrievalId: 'search-' + ++sequence, sessionId: 'reviewer', ratedAt}
+      if (verdict === 'good') db.reviews.markGood({...event, ids: [id]})
+      else db.reviews.recordBad({...event, id, reason: '失实'})
+    }
+  }
+  const query = (store = db) => store.search(fuzzy, {now, trace: true})
+  return {db, open, ids, rate, query}
+}
+
+test('R16 召回仅看相似度，近分调序保留原分、低相关警示和结果字段', async t => {
+  const {db, ids: [a, b, c], rate, query} = await feedbackFixture(t, [0.9, 0.89, 0.3],
+    {minimum: 1, thresholds: {text: 0.8}, low: 0.895})
+  const before = await query()
+  rate(a, 'bad', 50)
+  rate(c, 'good', 50)
+  const {results, trace} = await query()
+  assert.deepEqual(trace.lanes, before.trace.lanes)
+  assert.deepEqual(trace.union, [a, b])
+  assert.deepEqual(results, before.results.toReversed())
+  assert.deepEqual(results.map(row => row.low), [true, false])
+  assert.deepEqual((await db.search(fuzzy, {now})).results, results)
+  assert.deepEqual(trace.fullRanking.map(row => row.id), [b, a, c])
+  assert.equal(trace.fullRanking[2].feedbackGood, 50)
+  assert.equal(trace.scores.length, 2)
+  for (const {terms, ...detail} of trace.scores) {
+    assert.deepEqual(detail, trace.fullRanking.find(row => row.id === detail.id))
+    assert.equal(detail.score, terms[0].score)
+    assert.equal(detail.feedbackBad, detail.id === a ? 50 : 0)
+    assert.equal(detail.feedbackScore, detail.id === a ? 2 / 54 : 0.5)
+    assert.equal(detail.rankScore, detail.score + 0.04 * (detail.feedbackScore - 0.5))
+  }
+})
+
+test('R16 强烈相反评价无法逆转超过 beta 的分差', async t => {
+  const {ids, rate, query} = await feedbackFixture(t, [0.9, 0.85])
+  rate(ids[0], 'bad', 50)
+  rate(ids[1], 'good', 50)
+  assert.deepEqual(resultIds(await query()), ids)
+})
+
+test('R16 同分按平滑评价排序，无评价居中，先验可调且 beta 为零时恢复编号顺序', async t => {
+  const {ids, rate, query, open} = await feedbackFixture(t, [1, 1, 1, 1, 1])
+  const [a, b, c, d, e] = ids
+  rate(a, 'bad', 3)
+  rate(b, 'bad', 1)
+  rate(d, 'good', 1)
+  rate(e, 'good', 10)
+  const ranked = await query()
+  assert.deepEqual(resultIds(ranked), [e, d, c, b, a])
+  assert.deepEqual(ranked.trace.fullRanking.map(row => row.feedbackScore), [12/14, 3/5, 0.5, 2/5, 2/7])
+  const disabled = await query(open({config: {feedbackBeta: 0, feedbackPrior: 2}}))
+  assert.deepEqual(resultIds(disabled), ids)
+  assert.equal(disabled.trace.fullRanking[3].feedbackScore, 2/3)
+})
+
+test('R16 常驻调整消化维护时刻及之前的评价', async t => {
+  const {db, ids, rate, query} = await feedbackFixture(t, [1, 1])
+  rate(ids[0], 'bad', 1)
+  rate(ids[0], 'bad', 1, now)
+  assert.deepEqual(resultIds(await query()), ids.toReversed())
+  db.maintenance.setResidents([ids[0]])
+  assert.equal(db.read(ids[0]).last_maintained_at, now)
+  const ranked = await query()
+  assert.deepEqual(resultIds(ranked), ids)
+  assert.equal(ranked.trace.fullRanking[0].feedbackBad, 0)
+})
+
+test('R16 默认七天窗口包含下界，可扩展或缩到零，未来评价也计入', async t => {
+  const {ids, rate, query, open} = await feedbackFixture(t, [1, 1])
+  rate(ids[0], 'good', 20, now - 30 * day)
+  rate(ids[0], 'bad', 2)
+  rate(ids[0], 'good', 1, now - 7 * day)
+  const ranked = await query()
+  assert.deepEqual(resultIds(ranked), ids.toReversed())
+  assert.equal(ranked.trace.fullRanking[1].feedbackGood, 1)
+  assert.deepEqual(resultIds(await query(open({config: {feedbackRecentMs: 30 * day}}))), ids)
+  rate(ids[1], 'good', 1, now)
+  rate(ids[1], 'good', 1, now + 1)
+  const zero = await query(open({config: {feedbackRecentMs: 0}}))
+  assert.deepEqual(zero.trace.fullRanking.map(row => row.feedbackGood), [2, 0])
+})
+
+test('R16 纯硬范围保持创建时间倒序', async t => {
+  const {db, ids, rate} = await feedbackFixture(t, [1, 1])
+  rate(ids[0], 'good', 10)
+  rate(ids[1], 'bad', 10)
+  const ranked = await db.search(search(...ids), {now, trace: true})
+  assert.deepEqual(resultIds(ranked), ids.toReversed())
+  assert.ok(ranked.results.every(row => row.score === null && !row.low))
+  assert.deepEqual(ranked.trace.scores, [])
+})
+
+test('R16 拒绝非法反馈配置及非有限检索时间', async t => {
+  const {open} = fixture(t)
+  for (const [key, values] of Object.entries({
+    feedbackPrior: [0, -1, Infinity, NaN], feedbackBeta: [-1, Infinity, NaN],
+    feedbackRecentMs: [-1, 0.1, Number.MAX_SAFE_INTEGER + 1],
+  })) {
+    for (const value of values) assert.throws(() => open({config: {[key]: value}}), {location: '检索配置'})
+  }
+  const db = open()
+  for (const value of [NaN, Infinity, null, '0', undefined]) {
+    await assert.rejects(db.search(fuzzy, {now: value}), {location: 'now'})
+  }
+})
+
+test('R16 调整分完全相等时原始分优先于编号，微小分差不视为平局', async t => {
+  const {ids, rate, query, open} = await feedbackFixture(t, [0, 1], {feedbackBeta: 4})
+  rate(ids[0], 'good', 4)
+  const tied = await query()
+  assert.deepEqual(tied.trace.fullRanking.map(row => row.rankScore), [1, 1])
+  assert.deepEqual(resultIds(tied), ids.toReversed())
+  const close = await query(open({config: {feedbackBeta: 4 + 4 * Number.EPSILON}}))
+  assert.deepEqual(resultIds(close), ids)
+})

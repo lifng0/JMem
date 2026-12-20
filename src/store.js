@@ -32,6 +32,9 @@ function settings(options) {
   check(probability(config.lambda) && probability(config.low) && Object.values(config.thresholds).every(probability) &&
     integer(config.minimum) && config.minimum <= 50 && integer(config.limit) && integer(config.maxLimit) &&
     config.limit <= config.maxLimit && Number.isFinite(config.tau) && config.tau > 0 &&
+    Number.isFinite(config.feedbackPrior) && config.feedbackPrior > 0 &&
+    Number.isFinite(config.feedbackBeta) && config.feedbackBeta >= 0 &&
+    Number.isSafeInteger(config.feedbackRecentMs) && config.feedbackRecentMs >= 0 &&
     ['newest', 'oldest'].includes(config.rangeOrder), '检索配置')
   return config
 }
@@ -309,7 +312,10 @@ export function openMemory({directory, agentId, embedding, config: options}) {
     return all(view + " WHERE status = '已启用'" + (byPartition.length ? ' AND partition = ?' : ''), ...byPartition)
       .map(decode).filter(row => passes(row, spec.hard, parse))
   }
-  async function search(input, {trace = false, visible = [], signal} = {}) {
+  async function search(input, options = {}) {
+    const {trace = false, visible = [], signal} = options
+    const now = Object.hasOwn(options, 'now') ? options.now : Date.now()
+    check(Number.isFinite(now), 'now')
     signal?.throwIfAborted()
     const spec = query(input, parse, config)
     const diagnostic = trace === true ? {lanes: [], scores: []} : undefined
@@ -343,7 +349,11 @@ export function openMemory({directory, agentId, embedding, config: options}) {
       const rows = eligible(spec)
       if (diagnostic) diagnostic.eligible = rows.map(row => row.id)
       rows.forEach(populate)
-      const results = rank(rows, spec.fuzzy, parse, config, diagnostic).slice(0, spec.limit)
+      const counts = db.prepare(`SELECT count(*) FILTER (WHERE verdict = 'good') AS feedbackGood,
+        count(*) FILTER (WHERE verdict = 'bad') AS feedbackBad FROM reviews
+        WHERE memory_id = ? AND rated_at > ? AND rated_at >= ?`)
+      const feedback = row => counts.get(row.id.slice(4), row.last_maintained_at, now - config.feedbackRecentMs)
+      const results = rank(rows, spec.fuzzy, parse, config, diagnostic, feedback).slice(0, spec.limit)
         .map(({row, score}) => result(row, score))
       return {results, ...(diagnostic && {trace: diagnostic})}
     }, false)
